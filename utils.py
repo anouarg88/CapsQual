@@ -25,6 +25,13 @@ SEEK_INTERVAL_MIN = 1.0
 SEEK_INTERVAL_MAX = 60.0
 
 
+#: Playback volume, on VLC's 0-100 scale. Overridable in Edit → Settings →
+#: Audio Settings. 100 is unity gain — CapsQual does not amplify.
+DEFAULT_VOLUME = 100
+VOLUME_MIN = 0
+VOLUME_MAX = 100
+
+
 def resource_path(relative_path):
     """Return the absolute path to a resource (works for PyInstaller bundles).
 

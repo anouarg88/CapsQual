@@ -24,6 +24,9 @@ class VlcAudioPlayer(QThread):
         self.duration = 0.0
         self.current_position = 0.0
         self.playback_speed = 1.0
+        # VLC's scale is 0-100. Held here so a level chosen before a file is
+        # loaded is not lost when the player is created.
+        self.volume = 100
         self.audio_file_path = None
 
         # Try to import VLC and create instance
@@ -136,6 +139,32 @@ class VlcAudioPlayer(QThread):
         except Exception as e:
             logger.error(f"Error setting playback speed: {e}")
             return False
+
+    def set_volume(self, volume):
+        """Set playback volume on VLC's 0-100 scale.
+
+        The value is clamped and cached even when no media is loaded yet, so
+        the chosen level survives until a file is opened.
+        """
+        try:
+            volume = int(round(float(volume)))
+        except (TypeError, ValueError):
+            return False
+        volume = max(0, min(100, volume))
+        self.volume = volume
+        if not self.vlc_available or not self.player:
+            return False
+        try:
+            self.player.audio_set_volume(volume)
+            logger.info(f"Volume set to {volume}")
+            return True
+        except Exception as e:
+            logger.error(f"Error setting volume: {e}")
+            return False
+
+    def get_volume(self):
+        """Return the cached volume (0-100)."""
+        return self.volume
 
     def get_position(self):
         """Get current position in seconds"""

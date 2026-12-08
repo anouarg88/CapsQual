@@ -22,6 +22,7 @@ from widgets import ThemeToggle
 from utils import (
     logger, app_data_dir,
     DEFAULT_SEEK_INTERVAL, SEEK_INTERVAL_MIN, SEEK_INTERVAL_MAX,
+    DEFAULT_VOLUME, VOLUME_MIN, VOLUME_MAX,
 )
 from highlighting import FormattingMarkerHighlighter
 from generators import (
@@ -1395,13 +1396,15 @@ class RichEditDialog(QDialog):
 
 class SettingsDialog(QDialog):
     def __init__(self, current_font, current_theme, cjk_mode, base_directory,
-                 seek_interval=DEFAULT_SEEK_INTERVAL, parent=None):
+                 seek_interval=DEFAULT_SEEK_INTERVAL,
+                 volume=DEFAULT_VOLUME, parent=None):
         super().__init__(parent)
         self.selected_font = current_font
         self.current_theme = current_theme
         self.cjk_mode = cjk_mode
         self.base_directory = base_directory  # '' means system default
         self.seek_interval = seek_interval
+        self.volume = volume
         self.init_ui()
         
     def init_ui(self):
@@ -1469,6 +1472,29 @@ class SettingsDialog(QDialog):
         audio_group = QGroupBox("Audio Settings")
         audio_layout = QVBoxLayout(audio_group)
 
+        # ── Volume ──
+        volume_row = QHBoxLayout()
+        volume_row.addWidget(QLabel("Volume:"))
+        self.volume_slider = QSlider(Qt.Horizontal)
+        self.volume_slider.setMinimum(VOLUME_MIN)
+        self.volume_slider.setMaximum(VOLUME_MAX)
+        self.volume_slider.setSingleStep(5)
+        self.volume_slider.setPageStep(10)
+        self.volume_slider.setTickPosition(QSlider.TicksBelow)
+        self.volume_slider.setTickInterval(25)
+        self.volume_slider.setValue(self._clamp_volume(self.volume))
+        self.volume_slider.valueChanged.connect(self._update_volume_label)
+        volume_row.addWidget(self.volume_slider, 1)
+
+        self.volume_value_label = QLabel()
+        # Fixed width so the row does not twitch as the number changes.
+        self.volume_value_label.setMinimumWidth(70)
+        self.volume_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        volume_row.addWidget(self.volume_value_label)
+
+        audio_layout.addLayout(volume_row)
+
+        # ── Seek interval ──
         seek_row = QHBoxLayout()
         seek_row.addWidget(QLabel("Seek interval:"))
         self.seek_slider = QSlider(Qt.Horizontal)
@@ -1486,25 +1512,14 @@ class SettingsDialog(QDialog):
         seek_row.addWidget(self.seek_slider, 1)
 
         self.seek_value_label = QLabel()
-        # Fixed width so the row does not twitch as the number changes.
         self.seek_value_label.setMinimumWidth(70)
         self.seek_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         seek_row.addWidget(self.seek_value_label)
 
         audio_layout.addLayout(seek_row)
 
-        seek_hint = QLabel(
-            "How far [PgUp] / [PgDn] (and the \u23ea / \u23e9 buttons) "
-            "jump during playback."
-        )
-        seek_hint.setWordWrap(True)
-        # Muted help text. Disabling the label would grey it via the palette,
-        # which is too faint to read in dark mode, so colour it explicitly.
-        hint_colour = "#888" if _is_dark_theme(self) else "#555"
-        seek_hint.setStyleSheet(f"color: {hint_colour}; font-size: 11px;")
-        audio_layout.addWidget(seek_hint)
-
         self._update_seek_label(self.seek_slider.value())
+        self._update_volume_label(self.volume_slider.value())
 
         layout.addWidget(audio_group)
 
@@ -1559,6 +1574,26 @@ class SettingsDialog(QDialog):
     def get_seek_interval(self):
         """Return the chosen seek interval in seconds (float)."""
         return float(self.seek_slider.value())
+
+    @staticmethod
+    def _clamp_volume(value):
+        """Coerce an arbitrary value into VLC's 0-100 volume range."""
+        try:
+            volume = float(value)
+        except (TypeError, ValueError):
+            volume = DEFAULT_VOLUME
+        # float() accepts "nan"/"inf"; round() then raises on nan, so reject.
+        if not math.isfinite(volume):
+            volume = DEFAULT_VOLUME
+        return max(VOLUME_MIN, min(VOLUME_MAX, int(round(volume))))
+
+    def _update_volume_label(self, value):
+        """Keep the volume readout in step with the slider."""
+        self.volume_value_label.setText(f"{int(value)}%")
+
+    def get_volume(self):
+        """Return the chosen volume on VLC's 0-100 scale (int)."""
+        return int(self.volume_slider.value())
     
     def _update_base_path_display(self):
         if self.base_custom_radio.isChecked() and self.base_directory:

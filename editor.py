@@ -31,6 +31,7 @@ from PyQt5.QtGui import QFont, QKeySequence, QColor, QPalette, QTextCharFormat, 
 from utils import (
     resource_path, logger,
     DEFAULT_SEEK_INTERVAL, SEEK_INTERVAL_MIN, SEEK_INTERVAL_MAX,
+    DEFAULT_VOLUME, VOLUME_MIN, VOLUME_MAX,
 )
 from generators import (
     time_to_seconds, time_to_ms, format_timestamp, get_timestamp_width,
@@ -149,10 +150,11 @@ class SRTEditor(QMainWindow):
         # Load theme from global preferences (QSettings), not from projects
         theme_settings = QSettings('CapsQual', 'Preferences')
         self.current_theme = theme_settings.value('viewer_theme', 'light')
-        # Seek interval is a comfort setting, not project data: global, like
-        # the theme. QSettings.value() returns a str when the key was written
-        # by hand or by an older build, so coerce defensively.
+        # Seek interval and volume are comfort settings, not project data:
+        # global, like the theme. QSettings.value() returns a str when the key
+        # was written by hand or by an older build, so coerce defensively.
         self.seek_interval = self._load_seek_interval(theme_settings)
+        self.volume = self._load_volume(theme_settings)
         # Set initial theme palette so all widgets inherit theme colours
         QApplication.instance().setPalette(
             self._dark_palette() if self.current_theme == "dark" else self._light_palette()
@@ -1536,6 +1538,9 @@ class SRTEditor(QMainWindow):
             # Update speed controls based on player type
             self.update_speed_controls_state()
 
+            # Apply the configured volume to the freshly created player
+            self._apply_volume()
+
             logger.info(f"Audio loaded with VLC player: {audio_name}")
         else:
             QMessageBox.critical(self, "Error", f"Failed to load audio file (Install VLC)")
@@ -1609,6 +1614,23 @@ class SRTEditor(QMainWindow):
         # Clamp rather than reject: a slider range that later narrows must not
         # leave the transport buttons jumping an absurd distance.
         return max(SEEK_INTERVAL_MIN, min(SEEK_INTERVAL_MAX, seconds))
+
+    def _load_volume(self, settings):
+        """Read the volume preference, falling back to the default."""
+        raw = settings.value('volume', DEFAULT_VOLUME)
+        try:
+            volume = float(raw)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring unreadable volume preference: %r", raw)
+            return DEFAULT_VOLUME
+        if not math.isfinite(volume):
+            return DEFAULT_VOLUME
+        return max(VOLUME_MIN, min(VOLUME_MAX, int(round(volume))))
+
+    def _apply_volume(self):
+        """Push the configured volume onto the live player, if there is one."""
+        if self.audio_player and hasattr(self.audio_player, 'set_volume'):
+            self.audio_player.set_volume(self.volume)
 
     def _update_audio_button_tooltips(self):
         """Describe the current seek interval on the transport buttons."""
@@ -2130,13 +2152,15 @@ CapsQual was engineered with the help of DeepSeek AI.
         old_cjk = self.cjk_mode
         old_base = QSettings('CapsQual', 'Preferences').value('base_directory', '')
         dialog = SettingsDialog(self.text_display_font, self.current_theme, self.cjk_mode,
-                                old_base, seek_interval=self.seek_interval, parent=self)
+                                old_base, seek_interval=self.seek_interval,
+                                volume=self.volume, parent=self)
         if dialog.exec_() == QDialog.Accepted:
             new_font = dialog.get_font()
             new_cjk = dialog.get_cjk_mode()
             theme = dialog.get_theme()
             new_base = dialog.get_base_directory()
             new_seek = dialog.get_seek_interval()
+            new_volume = dialog.get_volume()
 
             # Apply theme globally (persisted via QSettings — not a project change)
             self.apply_viewer_theme(theme)
@@ -2150,6 +2174,12 @@ CapsQual was engineered with the help of DeepSeek AI.
                 self.seek_interval = new_seek
                 QSettings('CapsQual', 'Preferences').setValue('seek_interval', new_seek)
                 self._update_audio_button_tooltips()
+
+            # Apply volume globally — takes effect immediately on live playback
+            if new_volume != self.volume:
+                self.volume = new_volume
+                QSettings('CapsQual', 'Preferences').setValue('volume', new_volume)
+                self._apply_volume()
 
             # Apply font and CJK mode
             font_changed = (new_font.family() != old_font.family() or
@@ -2545,6 +2575,9 @@ CapsQual was engineered with the help of DeepSeek AI.
             self.audio_progress.setEnabled(True)
 
             self.update_speed_controls_state()
+
+            # Apply the configured volume to the freshly created player
+            self._apply_volume()
 
             logger.info(f"Audio loaded for project at normal speed: {audio_name}")
 

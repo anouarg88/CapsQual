@@ -781,6 +781,82 @@ def test_seek_without_audio_player_is_noop(editor):
     editor.rewind_audio()
     editor.forward_audio()
 
+# ── configurable volume ──────────────────────────────────────────
+
+class _VolumePlayer:
+    """Fake player that records the volume it was given."""
+
+    def __init__(self):
+        self.received = None
+
+    def set_volume(self, volume):
+        self.received = volume
+        return True
+
+    def cleanup(self):
+        pass
+
+
+def test_volume_defaults_to_full(editor):
+    """With no stored preference the volume is unity gain (100)."""
+    assert editor._load_volume(_FakeSettings(present=False)) == 100
+
+
+def test_volume_reads_stored_value(editor):
+    """A stored numeric preference is honoured."""
+    assert editor._load_volume(_FakeSettings(80)) == 80
+
+
+def test_volume_accepts_string_value(editor):
+    """QSettings hands back strings for hand-written keys."""
+    assert editor._load_volume(_FakeSettings("65")) == 65
+
+
+def test_volume_falls_back_on_junk(editor):
+    """An unreadable preference must not crash startup."""
+    assert editor._load_volume(_FakeSettings("garbage")) == 100
+
+
+def test_volume_falls_back_on_nan(editor):
+    """NaN/inf parse as floats but are not usable volumes."""
+    assert editor._load_volume(_FakeSettings(float("nan"))) == 100
+    assert editor._load_volume(_FakeSettings(float("inf"))) == 100
+
+
+def test_volume_is_clamped_to_range(editor):
+    """Out-of-range stored values are clamped, not obeyed."""
+    from utils import VOLUME_MIN, VOLUME_MAX
+    assert editor._load_volume(_FakeSettings(250)) == VOLUME_MAX
+    assert editor._load_volume(_FakeSettings(-5)) == VOLUME_MIN
+
+
+def test_apply_volume_pushes_to_player(editor):
+    """The configured volume reaches the live player."""
+    editor.volume = 72
+    editor.audio_player = _VolumePlayer()
+    editor._apply_volume()
+    assert editor.audio_player.received == 72
+
+
+def test_apply_volume_without_player_is_noop(editor):
+    """No audio loaded must not raise."""
+    editor.volume = 72
+    editor.audio_player = None
+    editor._apply_volume()
+
+
+def test_apply_volume_tolerates_player_without_set_volume(editor):
+    """A player lacking set_volume must not raise (older/alternative players)."""
+    class _NoVolumePlayer:
+        """Has cleanup() (teardown needs it) but not set_volume()."""
+
+        def cleanup(self):
+            pass
+
+    editor.volume = 72
+    editor.audio_player = _NoVolumePlayer()
+    editor._apply_volume()
+
 
 def test_settings_dialog_seek_slider(app):
     """The dialog slider round-trips the interval and pluralises its label."""
@@ -829,5 +905,111 @@ def test_settings_dialog_defaults_without_seek_arg(app):
     dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
     try:
         assert dialog.get_seek_interval() == 5.0
+        assert dialog.get_volume() == 100
+    finally:
+        dialog.close()
+
+
+def test_player_set_volume_clamps_and_caches(app):
+    """VlcAudioPlayer clamps to 0-100 and caches the value.
+
+    Constructed normally on purpose. ``VlcAudioPlayer`` extends ``QThread``,
+    so fabricating one with ``__new__`` to dodge the VLC import leaves the Qt
+    base uninitialised -- which PyQt turns into a fail-fast interpreter abort
+    (exit 0xC0000409) rather than a normal test failure.
+    """
+    from audio_players import VlcAudioPlayer
+
+    player = VlcAudioPlayer()
+    try:
+        # The cache is the contract that matters: a level chosen before any
+        # media is loaded must survive until a file is opened.
+        player.volume = 100
+        player.set_volume(80)
+        assert player.get_volume() == 80
+
+        player.set_volume(150)
+        assert player.get_volume() == 100
+        player.set_volume(-10)
+        assert player.get_volume() == 0
+
+        # Non-numeric input leaves the previous value untouched.
+        player.set_volume("junk")
+        assert player.get_volume() == 0
+
+        if player.vlc_available:
+            # With a real backend the clamped level is applied for real.
+            assert player.set_volume(80) is True
+            assert player.get_volume() == 80
+    finally:
+        player.cleanup()
+
+
+def test_settings_dialog_volume_slider(app):
+    """The dialog volume slider round-trips and formats as a percentage."""
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "", volume=80)
+    try:
+        assert dialog.volume_slider.value() == 80
+        assert dialog.get_volume() == 80
+        assert dialog.volume_value_label.text() == "80%"
+
+        dialog.volume_slider.setValue(0)
+        assert dialog.volume_value_label.text() == "0%"
+        dialog.volume_slider.setValue(100)
+        assert dialog.get_volume() == 100
+    finally:
+        dialog.close()
+
+
+def test_settings_dialog_volume_clamps_incoming(app):
+    """A wild stored volume cannot push the slider out of range."""
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+    from utils import VOLUME_MIN, VOLUME_MAX
+
+    for stored, expected in [(-20, VOLUME_MIN),
+                             (250, VOLUME_MAX),
+                             (float("nan"), 100),
+                             ("junk", 100)]:
+        dialog = SettingsDialog(QFont("Arial", 12), "light", False, "",
+                                volume=stored)
+        try:
+            assert dialog.get_volume() == expected
+        finally:
+            dialog.close()
+
+
+def test_audio_settings_has_both_sliders_and_no_hint_labels(app):
+    """Audio Settings shows Volume above Seek interval, with no help text."""
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QGroupBox, QLabel, QSlider
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+    try:
+        # Geometry is only meaningful once the widget has been laid out.
+        dialog.show()
+        app.processEvents()
+
+        groups = [g for g in dialog.findChildren(QGroupBox)
+                  if g.title() == "Audio Settings"]
+        assert len(groups) == 1
+        audio = groups[0]
+
+        assert len(audio.findChildren(QSlider)) == 2
+
+        # Order matters: volume is the upper row, seek the lower one.
+        volume_y = dialog.volume_slider.mapTo(
+            dialog, dialog.volume_slider.rect().topLeft()).y()
+        seek_y = dialog.seek_slider.mapTo(
+            dialog, dialog.seek_slider.rect().topLeft()).y()
+        assert volume_y < seek_y
+
+        # Only the two captions and two readouts -- no hint labels.
+        labels = [l.text() for l in audio.findChildren(QLabel)]
+        assert len(labels) == 4, f"unexpected labels: {labels}"
     finally:
         dialog.close()
