@@ -28,7 +28,10 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QTimer, QUrl, pyqtSignal, QPoint, QRect, QElapsedTimer, QThread, QSize, QRegularExpression, QSettings, QEvent
 from PyQt5.QtGui import QFont, QKeySequence, QColor, QPalette, QTextCharFormat, QTextCursor, QIcon, QPixmap
 
-from utils import resource_path, logger
+from utils import (
+    resource_path, logger,
+    DEFAULT_SEEK_INTERVAL, SEEK_INTERVAL_MIN, SEEK_INTERVAL_MAX,
+)
 from generators import (
     time_to_seconds, time_to_ms, format_timestamp, get_timestamp_width,
     format_srt_time,
@@ -146,6 +149,10 @@ class SRTEditor(QMainWindow):
         # Load theme from global preferences (QSettings), not from projects
         theme_settings = QSettings('CapsQual', 'Preferences')
         self.current_theme = theme_settings.value('viewer_theme', 'light')
+        # Seek interval is a comfort setting, not project data: global, like
+        # the theme. QSettings.value() returns a str when the key was written
+        # by hand or by an older build, so coerce defensively.
+        self.seek_interval = self._load_seek_interval(theme_settings)
         # Set initial theme palette so all widgets inherit theme colours
         QApplication.instance().setPalette(
             self._dark_palette() if self.current_theme == "dark" else self._light_palette()
@@ -714,6 +721,8 @@ class SRTEditor(QMainWindow):
         
         self.update_splash("Setting up shortcuts...")
         self.setup_shortcuts()
+        # Label the transport buttons with the configured seek distance
+        self._update_audio_button_tooltips()
         # Apply initial theme QSS (buttons, scrollbars, group boxes, labels)
         self._apply_theme_qss()
     
@@ -1587,19 +1596,41 @@ class SRTEditor(QMainWindow):
             self.btn_play.setText("⏸ (End)")
             self.is_playing = True
             
+    def _load_seek_interval(self, settings):
+        """Read the seek interval preference, falling back to the default."""
+        raw = settings.value('seek_interval', DEFAULT_SEEK_INTERVAL)
+        try:
+            seconds = float(raw)
+        except (TypeError, ValueError):
+            logger.warning("Ignoring unreadable seek_interval preference: %r", raw)
+            return DEFAULT_SEEK_INTERVAL
+        if not math.isfinite(seconds):
+            return DEFAULT_SEEK_INTERVAL
+        # Clamp rather than reject: a slider range that later narrows must not
+        # leave the transport buttons jumping an absurd distance.
+        return max(SEEK_INTERVAL_MIN, min(SEEK_INTERVAL_MAX, seconds))
+
+    def _update_audio_button_tooltips(self):
+        """Describe the current seek interval on the transport buttons."""
+        step = f"{self.seek_interval:g}"
+        if hasattr(self, 'btn_rewind'):
+            self.btn_rewind.setToolTip(f"Rewind {step} seconds (PgUp)")
+        if hasattr(self, 'btn_forward'):
+            self.btn_forward.setToolTip(f"Fast forward {step} seconds (PgDn)")
+
     def rewind_audio(self):
-        """Rewind by 5 seconds"""
+        """Jump playback backwards by the configured seek interval."""
         if self.audio_player:
             current_pos = self.audio_player.get_position()
-            new_pos = max(0, current_pos - 5)
+            new_pos = max(0, current_pos - self.seek_interval)
             self.audio_player.seek(new_pos)
-    
+
     def forward_audio(self):
-        """Fast forward by 5 seconds"""
+        """Jump playback forwards by the configured seek interval."""
         if self.audio_player:
             current_pos = self.audio_player.get_position()
             duration = self.audio_player.duration
-            new_pos = min(duration, current_pos + 5)
+            new_pos = min(duration, current_pos + self.seek_interval)
             self.audio_player.seek(new_pos)
     
     def seek_audio(self, position_percent):
@@ -2099,12 +2130,13 @@ CapsQual was engineered with the help of DeepSeek AI.
         old_cjk = self.cjk_mode
         old_base = QSettings('CapsQual', 'Preferences').value('base_directory', '')
         dialog = SettingsDialog(self.text_display_font, self.current_theme, self.cjk_mode,
-                                old_base, self)
+                                old_base, seek_interval=self.seek_interval, parent=self)
         if dialog.exec_() == QDialog.Accepted:
             new_font = dialog.get_font()
             new_cjk = dialog.get_cjk_mode()
             theme = dialog.get_theme()
             new_base = dialog.get_base_directory()
+            new_seek = dialog.get_seek_interval()
 
             # Apply theme globally (persisted via QSettings — not a project change)
             self.apply_viewer_theme(theme)
@@ -2112,6 +2144,12 @@ CapsQual was engineered with the help of DeepSeek AI.
             # Apply base directory globally
             if new_base != old_base:
                 QSettings('CapsQual', 'Preferences').setValue('base_directory', new_base)
+
+            # Apply seek interval globally (playback comfort, not project data)
+            if new_seek != self.seek_interval:
+                self.seek_interval = new_seek
+                QSettings('CapsQual', 'Preferences').setValue('seek_interval', new_seek)
+                self._update_audio_button_tooltips()
 
             # Apply font and CJK mode
             font_changed = (new_font.family() != old_font.family() or

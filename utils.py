@@ -13,6 +13,18 @@ logger = logging.getLogger(__name__)
 APP_NAME = "CapsQual"
 
 
+#: How far the audio transport controls (PgUp / PgDn, ⏪ / ⏩) jump, in
+#: seconds. Overridable in Edit → Settings → Audio Settings; this is the
+#: fallback used when the preference has never been set or is unreadable.
+#:
+#: These live in ``utils`` because both sides need them and neither may
+#: import the other: ``editor.py`` already imports ``dialogs.py``, so the
+#: settings dialog cannot import the editor for its range limits.
+DEFAULT_SEEK_INTERVAL = 5.0
+SEEK_INTERVAL_MIN = 1.0
+SEEK_INTERVAL_MAX = 60.0
+
+
 def resource_path(relative_path):
     """Return the absolute path to a resource (works for PyInstaller bundles).
 

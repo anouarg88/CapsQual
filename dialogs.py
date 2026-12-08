@@ -1,5 +1,6 @@
 """Dialog windows for CapsQual."""
 import html
+import math
 import os
 import json
 import re
@@ -11,14 +12,17 @@ from PyQt5.QtWidgets import (
     QPushButton, QLineEdit, QWidget, QMessageBox, QComboBox, QStackedWidget,
     QScrollArea, QFrame, QSizePolicy, QGridLayout, QFileDialog, QCheckBox,
     QRadioButton, QGroupBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QShortcut, QFontDialog, QFormLayout, QApplication,
-    QTreeWidget, QTreeWidgetItem
+    QTreeWidget, QTreeWidgetItem, QSlider
 )
 from PyQt5.QtCore import Qt, QTimer, QRect
 from PyQt5.QtGui import QFont, QKeySequence
 
 from widgets import ThemeToggle
 
-from utils import logger, app_data_dir
+from utils import (
+    logger, app_data_dir,
+    DEFAULT_SEEK_INTERVAL, SEEK_INTERVAL_MIN, SEEK_INTERVAL_MAX,
+)
 from highlighting import FormattingMarkerHighlighter
 from generators import (
     generate_srt_text, generate_transcript_text, strip_markup
@@ -1390,17 +1394,22 @@ class RichEditDialog(QDialog):
         return self.text_edit.text()
 
 class SettingsDialog(QDialog):
-    def __init__(self, current_font, current_theme, cjk_mode, base_directory, parent=None):
+    def __init__(self, current_font, current_theme, cjk_mode, base_directory,
+                 seek_interval=DEFAULT_SEEK_INTERVAL, parent=None):
         super().__init__(parent)
         self.selected_font = current_font
         self.current_theme = current_theme
         self.cjk_mode = cjk_mode
         self.base_directory = base_directory  # '' means system default
+        self.seek_interval = seek_interval
         self.init_ui()
         
     def init_ui(self):
         self.setWindowTitle("Settings")
-        self.setGeometry(100, 100, 500, 360)
+        self.setGeometry(100, 100, 500, 500)
+        # Grow-only: the extra Audio Settings group adds height, and a fixed
+        # geometry would clip it on high-DPI displays or at large font sizes.
+        self.setMinimumHeight(440)
         
         layout = QVBoxLayout(self)
         
@@ -1456,6 +1465,49 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(project_group)
 
+        # ── Audio Settings ───────────────────────────────────────
+        audio_group = QGroupBox("Audio Settings")
+        audio_layout = QVBoxLayout(audio_group)
+
+        seek_row = QHBoxLayout()
+        seek_row.addWidget(QLabel("Seek interval:"))
+        self.seek_slider = QSlider(Qt.Horizontal)
+        # The slider works in whole seconds — fractional steps would be
+        # unusable at this width, and 1 s is already finer than people can
+        # judge by ear.
+        self.seek_slider.setMinimum(int(SEEK_INTERVAL_MIN))
+        self.seek_slider.setMaximum(int(SEEK_INTERVAL_MAX))
+        self.seek_slider.setSingleStep(1)
+        self.seek_slider.setPageStep(5)
+        self.seek_slider.setTickPosition(QSlider.TicksBelow)
+        self.seek_slider.setTickInterval(5)
+        self.seek_slider.setValue(self._clamp_seek_seconds(self.seek_interval))
+        self.seek_slider.valueChanged.connect(self._update_seek_label)
+        seek_row.addWidget(self.seek_slider, 1)
+
+        self.seek_value_label = QLabel()
+        # Fixed width so the row does not twitch as the number changes.
+        self.seek_value_label.setMinimumWidth(70)
+        self.seek_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        seek_row.addWidget(self.seek_value_label)
+
+        audio_layout.addLayout(seek_row)
+
+        seek_hint = QLabel(
+            "How far [PgUp] / [PgDn] (and the \u23ea / \u23e9 buttons) "
+            "jump during playback."
+        )
+        seek_hint.setWordWrap(True)
+        # Muted help text. Disabling the label would grey it via the palette,
+        # which is too faint to read in dark mode, so colour it explicitly.
+        hint_colour = "#888" if _is_dark_theme(self) else "#555"
+        seek_hint.setStyleSheet(f"color: {hint_colour}; font-size: 11px;")
+        audio_layout.addWidget(seek_hint)
+
+        self._update_seek_label(self.seek_slider.value())
+
+        layout.addWidget(audio_group)
+
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
@@ -1475,6 +1527,38 @@ class SettingsDialog(QDialog):
     
     def get_cjk_mode(self):
         return self.cjk_checkbox.isChecked()
+
+    # ── Audio settings helpers ───────────────────────────────────
+
+    @staticmethod
+    def _clamp_seek_seconds(value):
+        """Coerce an arbitrary value into the slider's integer range.
+
+        A stored preference could be a string, a float, a value from an older
+        build, or nonsense — the settings file is user-editable, so this must
+        never be able to raise or silently produce an out-of-range slider.
+        """
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            seconds = DEFAULT_SEEK_INTERVAL
+        # float() happily accepts "nan"/"inf"; round() then raises on nan and
+        # produces a nonsense int on inf, so reject them explicitly.
+        if not math.isfinite(seconds):
+            seconds = DEFAULT_SEEK_INTERVAL
+        seconds = int(round(seconds))
+        return max(int(SEEK_INTERVAL_MIN), min(int(SEEK_INTERVAL_MAX), seconds))
+
+    def _update_seek_label(self, value):
+        """Keep the numeric readout in step with the slider."""
+        seconds = int(value)
+        self.seek_value_label.setText(
+            f"{seconds} second" if seconds == 1 else f"{seconds} seconds"
+        )
+
+    def get_seek_interval(self):
+        """Return the chosen seek interval in seconds (float)."""
+        return float(self.seek_slider.value())
     
     def _update_base_path_display(self):
         if self.base_custom_radio.isChecked() and self.base_directory:
@@ -2264,8 +2348,8 @@ SHORTCUT_SECTIONS = [
     ]),
     ("Audio Controls", [
         ("End", "Play/Pause audio"),
-        ("PgUp", "Rewind 5 seconds"),
-        ("PgDn", "Fast forward 5 seconds"),
+        ("PgUp", "Rewind by the seek interval (default 5 s)"),
+        ("PgDn", "Fast forward by the seek interval (default 5 s)"),
         ("Ctrl+J", "Jump to Time"),
         ("Shift+L", "Jump to Current Audio Location"),
         ("Ctrl+L", "Toggle Auto-sync to Audio"),

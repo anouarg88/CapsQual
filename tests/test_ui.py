@@ -671,3 +671,163 @@ def test_time_conversion(editor):
     assert time_to_seconds("00:01:30,500") == 90.5
     assert time_to_ms("00:01:30,500") == 90500
     assert ms_to_time(90500) == "00:01:30,500"
+
+# ── configurable seek interval ───────────────────────────────────
+
+class _FakePlayer:
+    """Minimal stand-in for VlcAudioPlayer.
+
+    ``cleanup()`` is not optional: the ``editor`` fixture closes the window at
+    teardown, and ``SRTEditor.closeEvent`` calls ``audio_player.cleanup()``.
+    Without it the AttributeError is raised from inside a Qt virtual, which
+    PyQt turns into a silent fail-fast crash of the interpreter rather than a
+    test failure.
+    """
+
+    def __init__(self, position, duration=100.0):
+        self.position = position
+        self.duration = duration
+
+    def get_position(self):
+        return self.position
+
+    def seek(self, position):
+        self.position = position
+
+    def cleanup(self):
+        pass
+
+
+class _FakeSettings:
+    """Stands in for QSettings, returning a fixed value for any key."""
+
+    def __init__(self, value=None, present=True):
+        self._value = value
+        self._present = present
+
+    def value(self, key, default=None):
+        return self._value if self._present else default
+
+
+def test_seek_interval_defaults_to_five(editor):
+    """With no stored preference the transport step is 5 s."""
+    assert editor._load_seek_interval(_FakeSettings(present=False)) == 5.0
+
+
+def test_seek_interval_reads_stored_value(editor):
+    """A stored numeric preference is honoured."""
+    assert editor._load_seek_interval(_FakeSettings(12)) == 12.0
+
+
+def test_seek_interval_accepts_string_value(editor):
+    """QSettings hands back strings when the key was written by hand."""
+    assert editor._load_seek_interval(_FakeSettings("12")) == 12.0
+
+
+def test_seek_interval_falls_back_on_junk(editor):
+    """An unreadable preference must not crash startup."""
+    assert editor._load_seek_interval(_FakeSettings("garbage")) == 5.0
+
+
+def test_seek_interval_falls_back_on_nan(editor):
+    """NaN/inf parse as floats but cannot be used as a step."""
+    assert editor._load_seek_interval(_FakeSettings(float("nan"))) == 5.0
+    assert editor._load_seek_interval(_FakeSettings(float("inf"))) == 5.0
+
+
+def test_seek_interval_is_clamped_to_range(editor):
+    """Out-of-range stored values are clamped, not obeyed."""
+    from utils import SEEK_INTERVAL_MIN, SEEK_INTERVAL_MAX
+    assert editor._load_seek_interval(_FakeSettings(9999)) == SEEK_INTERVAL_MAX
+    assert editor._load_seek_interval(_FakeSettings(-4)) == SEEK_INTERVAL_MIN
+
+
+def test_rewind_uses_configured_interval(editor):
+    """PgUp moves back by the configured step, not a hardcoded 5 s."""
+    editor.seek_interval = 2.0
+    editor.audio_player = _FakePlayer(50.0)
+    editor.rewind_audio()
+    assert editor.audio_player.position == 48.0
+
+
+def test_forward_uses_configured_interval(editor):
+    """PgDn moves forward by the configured step."""
+    editor.seek_interval = 20.0
+    editor.audio_player = _FakePlayer(50.0)
+    editor.forward_audio()
+    assert editor.audio_player.position == 70.0
+
+
+def test_rewind_never_goes_negative(editor):
+    """Rewinding near the start clamps at zero."""
+    editor.seek_interval = 30.0
+    editor.audio_player = _FakePlayer(10.0)
+    editor.rewind_audio()
+    assert editor.audio_player.position == 0
+
+
+def test_forward_never_passes_duration(editor):
+    """Fast-forwarding near the end clamps at the duration."""
+    editor.seek_interval = 30.0
+    editor.audio_player = _FakePlayer(90.0, duration=100.0)
+    editor.forward_audio()
+    assert editor.audio_player.position == 100.0
+
+
+def test_seek_without_audio_player_is_noop(editor):
+    """Transport methods must not raise when no audio is loaded."""
+    editor.seek_interval = 5.0
+    editor.audio_player = None
+    editor.rewind_audio()
+    editor.forward_audio()
+
+
+def test_settings_dialog_seek_slider(app):
+    """The dialog slider round-trips the interval and pluralises its label."""
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "",
+                            seek_interval=12.0)
+    try:
+        assert dialog.seek_slider.value() == 12
+        assert dialog.get_seek_interval() == 12.0
+        assert dialog.seek_value_label.text() == "12 seconds"
+
+        dialog.seek_slider.setValue(1)
+        assert dialog.seek_value_label.text() == "1 second"
+
+        dialog.seek_slider.setValue(60)
+        assert dialog.get_seek_interval() == 60.0
+    finally:
+        dialog.close()
+
+
+def test_settings_dialog_clamps_incoming_value(app):
+    """A wild stored preference cannot push the slider out of range."""
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+    from utils import SEEK_INTERVAL_MIN, SEEK_INTERVAL_MAX
+
+    for stored, expected in [(-10, SEEK_INTERVAL_MIN),
+                             (9999, SEEK_INTERVAL_MAX),
+                             (float("nan"), 5),
+                             ("junk", 5)]:
+        dialog = SettingsDialog(QFont("Arial", 12), "light", False, "",
+                                seek_interval=stored)
+        try:
+            assert dialog.get_seek_interval() == expected
+        finally:
+            dialog.close()
+
+
+def test_settings_dialog_defaults_without_seek_arg(app):
+    """The seek parameter is optional so existing callers keep working."""
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+    try:
+        assert dialog.get_seek_interval() == 5.0
+    finally:
+        dialog.close()
