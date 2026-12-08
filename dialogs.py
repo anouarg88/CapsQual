@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QRadioButton, QGroupBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QShortcut, QFontDialog, QFormLayout, QApplication,
     QTreeWidget, QTreeWidgetItem, QSlider
 )
-from PyQt5.QtCore import Qt, QTimer, QRect
+from PyQt5.QtCore import Qt, QTimer, QRect, pyqtSignal
 from PyQt5.QtGui import QFont, QKeySequence
 
 from widgets import ThemeToggle
@@ -1395,6 +1395,12 @@ class RichEditDialog(QDialog):
         return self.text_edit.text()
 
 class SettingsDialog(QDialog):
+    #: Emitted when Apply is pressed. The owner applies whatever the dialog
+    #: currently shows; the dialog stays open.
+    apply_requested = pyqtSignal()
+    #: Emitted whenever any control changes, so Apply can enable itself.
+    changed = pyqtSignal()
+
     def __init__(self, current_font, current_theme, cjk_mode, base_directory,
                  seek_interval=DEFAULT_SEEK_INTERVAL,
                  volume=DEFAULT_VOLUME, parent=None):
@@ -1523,16 +1529,54 @@ class SettingsDialog(QDialog):
 
         layout.addWidget(audio_group)
 
-        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        button_box.accepted.connect(self.accept)
-        button_box.rejected.connect(self.reject)
-        layout.addWidget(button_box)
-        
+        # Deliberately plain QPushButtons in a QHBoxLayout rather than a
+        # QDialogButtonBox. QDialogButtonBox owns its button order and
+        # re-lays them out from its own role table on every polish (show,
+        # style change, resize). Reordering its internal layout after
+        # construction is unstable — it produced Apply|Cancel|OK at times and
+        # silently lost the custom order on the native Windows style. An
+        # explicit layout is the only way to guarantee Apply|OK|Cancel.
+        button_row = QHBoxLayout()
+        button_row.addStretch(1)
+
+        self.apply_button = QPushButton("Apply")
+        self.apply_button.setDefault(False)
+        self.apply_button.setAutoDefault(False)
+        self.apply_button.clicked.connect(self._on_apply)
+        button_row.addWidget(self.apply_button)
+
+        self.ok_button = QPushButton("OK")
+        self.ok_button.setDefault(True)
+        self.ok_button.clicked.connect(self.accept)
+        button_row.addWidget(self.ok_button)
+
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setAutoDefault(False)
+        self.cancel_button.clicked.connect(self.reject)
+        button_row.addWidget(self.cancel_button)
+
+        layout.addLayout(button_row)
+
+        # Enable Apply only when something has actually changed.
+        self.apply_button.setEnabled(False)
+        self.volume_slider.valueChanged.connect(self.changed)
+        self.seek_slider.valueChanged.connect(self.changed)
+        self.cjk_checkbox.toggled.connect(self.changed)
+        self.theme_toggle.changed.connect(self.changed)
+        self.changed.connect(lambda: self.apply_button.setEnabled(True))
+
+    def _on_apply(self):
+        """Apply the current values without closing the dialog."""
+        self.apply_requested.emit()
+
     def select_font(self):
         font, ok = QFontDialog.getFont(self.selected_font, self)
         if ok:
             self.selected_font = font
             self.font_button.setText(f"{font.family()} {font.pointSize()}pt")
+            # Picking a font mutates state without touching a widget signal,
+            # so the change has to be announced explicitly.
+            self.changed.emit()
     
     def get_font(self):
         return self.selected_font

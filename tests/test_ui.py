@@ -982,6 +982,171 @@ def test_settings_dialog_volume_clamps_incoming(app):
             dialog.close()
 
 
+def _button_order(dialog):
+    """Return the dialog's buttons ordered by on-screen x position."""
+    return [text for _, text in sorted(
+        (btn.x(), btn.text())
+        for btn in (dialog.apply_button, dialog.ok_button, dialog.cancel_button))]
+
+
+def test_settings_dialog_has_apply_button_left_of_ok(app):
+    """Apply sits immediately left of OK, with Cancel rightmost."""
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+    try:
+        dialog.show()
+        app.processEvents()
+
+        assert _button_order(dialog) == ["Apply", "OK", "Cancel"], (
+            f"unexpected order: {_button_order(dialog)}")
+
+        assert dialog.apply_button.x() < dialog.ok_button.x() < dialog.cancel_button.x()
+    finally:
+        dialog.close()
+
+
+def test_button_order_survives_styling_and_resize(app):
+    """The order must not be re-sorted by Qt after construction.
+
+    This is the regression guard for the QDialogButtonBox approach, whose
+    internal re-layout silently restored its own per-style order on the
+    native Windows style.
+    """
+    from PyQt5.QtGui import QFont
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+    try:
+        dialog.show()
+        app.processEvents()
+        # Force the events that made QDialogButtonBox re-sort itself.
+        dialog.resize(520, 560)
+        app.processEvents()
+        dialog.setStyleSheet("")
+        app.processEvents()
+
+        assert _button_order(dialog) == ["Apply", "OK", "Cancel"], (
+            f"order changed after repolish: {_button_order(dialog)}")
+    finally:
+        dialog.close()
+
+
+def test_apply_disabled_until_something_changes(app):
+    """Apply starts disabled so a stray click cannot write preferences."""
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QDialogButtonBox
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+    try:
+        assert not dialog.apply_button.isEnabled()
+
+        dialog.volume_slider.setValue(42)
+        assert dialog.apply_button.isEnabled()
+    finally:
+        dialog.close()
+
+
+def test_apply_enabled_by_theme_and_seek_and_cjk(app):
+    """Every control that can change a setting enables Apply."""
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QDialogButtonBox
+    from dialogs import SettingsDialog
+
+    for mutate in (
+        lambda d: d.seek_slider.setValue(30),
+        lambda d: d.cjk_checkbox.setChecked(True),
+        lambda d: d.theme_toggle.set_dark(not d.theme_toggle.is_dark()),
+    ):
+        dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+        try:
+            assert not dialog.apply_button.isEnabled()
+            mutate(dialog)
+            assert dialog.apply_button.isEnabled()
+        finally:
+            dialog.close()
+
+
+def test_apply_emits_and_keeps_dialog_open(app):
+    """Apply fires the signal and does NOT accept/close the dialog."""
+    from PyQt5.QtGui import QFont
+    from PyQt5.QtWidgets import QDialogButtonBox, QDialog
+    from dialogs import SettingsDialog
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "")
+    try:
+        dialog.show()
+        app.processEvents()
+        fired = []
+        dialog.apply_requested.connect(lambda: fired.append(True))
+
+        apply_btn = dialog.apply_button
+        # Apply is disabled until something changes, and a disabled button
+        # emits no clicked() -- so make a change first.
+        dialog.volume_slider.setValue(33)
+        assert apply_btn.isEnabled()
+
+        apply_btn.click()
+        app.processEvents()
+
+        assert fired, "apply_requested was not emitted"
+        assert dialog.isVisible(), "Apply must not close the dialog"
+        assert dialog.result() != QDialog.Accepted
+    finally:
+        dialog.close()
+
+
+def test_apply_settings_is_idempotent(app):
+    """Re-applying identical values must not repeat side effects.
+
+    Apply can be pressed any number of times, and OK applies again on top,
+    so _apply_settings has to be safe to call repeatedly.
+    """
+    from PyQt5.QtGui import QFont
+    from editor import SRTEditor
+    from transcript import Transcript
+    from dialogs import SettingsDialog
+
+    editor = SRTEditor.__new__(SRTEditor)
+    editor.transcript = Transcript()      # backs the cjk_mode property
+    editor.text_display_font = QFont("Arial", 12)
+    editor.cjk_mode = False
+    editor.seek_interval = 5.0
+    editor.volume = 80
+
+    counts = {"volume": 0, "tooltips": 0, "display": 0, "mark": 0}
+    editor.apply_viewer_theme = lambda theme: None
+    editor.text_display = type("D", (), {"setFont": lambda s, f: None})()
+    editor._apply_volume = lambda: counts.__setitem__("volume", counts["volume"] + 1)
+    editor._update_audio_button_tooltips = (
+        lambda: counts.__setitem__("tooltips", counts["tooltips"] + 1))
+    editor.update_display = (
+        lambda: counts.__setitem__("display", counts["display"] + 1))
+    editor.mark_unsaved_changes = (
+        lambda: counts.__setitem__("mark", counts["mark"] + 1))
+
+    dialog = SettingsDialog(QFont("Arial", 12), "light", False, "",
+                            seek_interval=5.0, volume=80)
+    try:
+        # Nothing changed: no side effects at all.
+        editor._apply_settings(dialog, "")
+        assert counts == {"volume": 0, "tooltips": 0, "display": 0, "mark": 0}
+
+        # Change volume: exactly one volume application.
+        dialog.volume_slider.setValue(40)
+        editor._apply_settings(dialog, "")
+        assert editor.volume == 40
+        assert counts["volume"] == 1
+
+        # Apply the identical state again: still just the one.
+        editor._apply_settings(dialog, "")
+        assert counts["volume"] == 1
+    finally:
+        dialog.close()
+
+
 def test_audio_settings_has_both_sliders_and_no_hint_labels(app):
     """Audio Settings shows Volume above Seek interval, with no help text."""
     from PyQt5.QtGui import QFont

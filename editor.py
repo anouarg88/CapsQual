@@ -2148,52 +2148,66 @@ CapsQual was engineered with the help of DeepSeek AI.
         return ''
 
     def open_settings(self):
-        old_font = QFont(self.text_display_font)
-        old_cjk = self.cjk_mode
         old_base = QSettings('CapsQual', 'Preferences').value('base_directory', '')
         dialog = SettingsDialog(self.text_display_font, self.current_theme, self.cjk_mode,
                                 old_base, seek_interval=self.seek_interval,
                                 volume=self.volume, parent=self)
+        # Apply keeps the dialog open, so the handler runs on every press and
+        # never closes the dialog. _apply_settings is idempotent: each branch
+        # compares against the current value and only acts on a real change.
+        dialog.apply_requested.connect(
+            lambda: self._apply_settings(dialog, old_base))
         if dialog.exec_() == QDialog.Accepted:
-            new_font = dialog.get_font()
-            new_cjk = dialog.get_cjk_mode()
-            theme = dialog.get_theme()
-            new_base = dialog.get_base_directory()
-            new_seek = dialog.get_seek_interval()
-            new_volume = dialog.get_volume()
+            self._apply_settings(dialog, old_base)
 
-            # Apply theme globally (persisted via QSettings — not a project change)
-            self.apply_viewer_theme(theme)
+    def _apply_settings(self, dialog, old_base):
+        """Push the dialog's current values into the app and persist them.
 
-            # Apply base directory globally
-            if new_base != old_base:
-                QSettings('CapsQual', 'Preferences').setValue('base_directory', new_base)
+        Called both by the Apply button and on OK. Safe to call repeatedly:
+        every step is a no-op when the value is unchanged.
+        """
+        old_font = QFont(self.text_display_font)
+        old_cjk = self.cjk_mode
 
-            # Apply seek interval globally (playback comfort, not project data)
-            if new_seek != self.seek_interval:
-                self.seek_interval = new_seek
-                QSettings('CapsQual', 'Preferences').setValue('seek_interval', new_seek)
-                self._update_audio_button_tooltips()
+        new_font = dialog.get_font()
+        new_cjk = dialog.get_cjk_mode()
+        theme = dialog.get_theme()
+        new_base = dialog.get_base_directory()
+        new_seek = dialog.get_seek_interval()
+        new_volume = dialog.get_volume()
 
-            # Apply volume globally — takes effect immediately on live playback
-            if new_volume != self.volume:
-                self.volume = new_volume
-                QSettings('CapsQual', 'Preferences').setValue('volume', new_volume)
-                self._apply_volume()
+        # Apply theme globally (persisted via QSettings — not a project change)
+        self.apply_viewer_theme(theme)
 
-            # Apply font and CJK mode
-            font_changed = (new_font.family() != old_font.family() or
-                            new_font.pointSize() != old_font.pointSize())
-            if font_changed:
-                self.text_display_font = new_font
-                self.text_display.setFont(self.text_display_font)
-            if new_cjk != old_cjk:
-                self.cjk_mode = new_cjk
-                self.update_display()   # refresh display to apply indentation changes
+        # Apply base directory globally
+        if new_base != old_base:
+            QSettings('CapsQual', 'Preferences').setValue('base_directory', new_base)
 
-            # Only mark unsaved if font or CJK mode changed (theme is global, not project-scoped)
-            if font_changed or new_cjk != old_cjk:
-                self.mark_unsaved_changes()
+        # Apply seek interval globally (playback comfort, not project data)
+        if new_seek != self.seek_interval:
+            self.seek_interval = new_seek
+            QSettings('CapsQual', 'Preferences').setValue('seek_interval', new_seek)
+            self._update_audio_button_tooltips()
+
+        # Apply volume globally — takes effect immediately on live playback
+        if new_volume != self.volume:
+            self.volume = new_volume
+            QSettings('CapsQual', 'Preferences').setValue('volume', new_volume)
+            self._apply_volume()
+
+        # Apply font and CJK mode
+        font_changed = (new_font.family() != old_font.family() or
+                        new_font.pointSize() != old_font.pointSize())
+        if font_changed:
+            self.text_display_font = new_font
+            self.text_display.setFont(self.text_display_font)
+        if new_cjk != old_cjk:
+            self.cjk_mode = new_cjk
+            self.update_display()   # refresh display to apply indentation changes
+
+        # Only mark unsaved if font or CJK mode changed (theme is global, not project-scoped)
+        if font_changed or new_cjk != old_cjk:
+            self.mark_unsaved_changes()
             
     def open_project_memo(self):
         """Open project memo dialog"""

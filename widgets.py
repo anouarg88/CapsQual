@@ -993,6 +993,10 @@ class CollapsibleSplitter(QSplitter):
 class ThemeToggle(QWidget):
     """Pill-style light/dark toggle switch."""
 
+    #: Emitted only when the mode actually changes (not on no-op clicks), so
+    #: listeners can use it to track "has anything been modified?".
+    changed = pyqtSignal()
+
     def __init__(self, dark=False, parent=None):
         super().__init__(parent)
         self._dark = dark
@@ -1021,6 +1025,7 @@ class ThemeToggle(QWidget):
         if dark != self._dark:
             self._dark = dark
             self._apply_style()
+            self.changed.emit()
 
     def is_dark(self):
         return self._dark
