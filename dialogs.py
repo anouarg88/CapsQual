@@ -1759,6 +1759,51 @@ class JsonImportDialog(QDialog):
         else:
             return "one_block"
 
+class DeleteSegmentDialog(QDialog):
+    """Confirm deleting a transcript segment.
+
+    Offers a "don't ask again" option; the caller decides how long that lasts
+    (CapsQual keeps it for the session, not across restarts).
+    """
+
+    def __init__(self, preview, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Delete Segment")
+        self.setMinimumWidth(420)
+        self.init_ui(preview)
+
+    def init_ui(self, preview):
+        layout = QVBoxLayout(self)
+
+        message = QLabel("Delete this segment?")
+        message.setStyleSheet("font-weight: bold;")
+        layout.addWidget(message)
+
+        if preview:
+            preview_label = QLabel(preview)
+            preview_label.setWordWrap(True)
+            preview_label.setStyleSheet(
+                "font-family: monospace; padding: 6px; border: 1px solid palette(mid);")
+            layout.addWidget(preview_label)
+
+        warning = QLabel("This can be undone with Ctrl+Z.")
+        hint_colour = "#888" if _is_dark_theme(self) else "#555"
+        warning.setStyleSheet(f"color: {hint_colour}; font-size: 11px;")
+        layout.addWidget(warning)
+
+        self.dont_ask_check = QCheckBox("Don't ask again this session")
+        layout.addWidget(self.dont_ask_check)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box.button(QDialogButtonBox.Ok).setText("Delete")
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+
+    def dont_ask_again(self):
+        return self.dont_ask_check.isChecked()
+
+
 class UnassignedSegmentsDialog(QDialog):
     def __init__(self, unassigned_count, parent=None):
         super().__init__(parent)

@@ -55,7 +55,8 @@ from dialogs import (
     TextSelectionDialog, BlockSplitDialog, EnhancedSymbolDialog, CommentDialog,
     RichEditDialog, EditTimestampsDialog, SettingsDialog, ProjectMemoDialog, JsonImportDialog,
     UnassignedSegmentsDialog, ExportPreviewDialog, SearchDialog, JumpToTimeDialog,
-    EnhancedPlacementDialog, PlacementDialog, InsertPausesDialog, ShortcutsDialog
+    EnhancedPlacementDialog, PlacementDialog, InsertPausesDialog, ShortcutsDialog,
+    DeleteSegmentDialog
 )
 from widgets import SpeedKnob, WaveformViewer, CollapsibleSplitter, CollapsibleSplitterHandle
 
@@ -139,6 +140,16 @@ class SRTEditor(QMainWindow):
         self.max_undo = 100
 
         self.context_blocks = 5
+        # Centre segment of the visible transcript window. Kept separate from
+        # current_block_index so mouse selection does not move the view; only
+        # keyboard navigation and explicit jumps re-anchor it.
+        self._window_anchor_index = 0
+        # (start, end) of the last rendered window, used to decide whether a
+        # redraw kept the same text (and so should preserve scroll offset).
+        self._last_rendered_window = None
+        # Session-scoped: set when the user ticks "don't ask again" in the
+        # delete confirmation. Never persisted -- a restart asks again.
+        self.skip_delete_confirmation = False
         self.current_file_path = None
         self.timestamp_style = "curly"
         self.custom_timestamp_pattern = "{HH:mm:ss}"
@@ -379,6 +390,10 @@ class SRTEditor(QMainWindow):
         self.text_display.setMinimumWidth(150)   # allow it to shrink
         self.text_display.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)  # horizontal scroll if needed
         self.text_display.setAcceptDrops(False)  # let drops propagate to parent window
+        # Mouse interaction with segments: click selects, double click plays,
+        # right click opens the segment menu. Installed on the *viewport*, which
+        # is the widget that actually receives mouse events for a QTextEdit.
+        self.text_display.viewport().installEventFilter(self)
         left_panel.addWidget(self.text_display)
         self.highlighter = FormattingMarkerHighlighter(self.text_display.document())
         
@@ -1893,6 +1908,30 @@ class SRTEditor(QMainWindow):
                 return super().eventFilter(obj, event)
             if self._handle_waveform_shortcut(event):
                 return True
+
+        # Transcript viewer: segment-level mouse interaction. Handled here
+        # rather than subclassing QTextEdit, because the display is a plain
+        # read-only QTextEdit and this is the only place it is constructed.
+        elif (hasattr(self, 'text_display')
+                and obj is self.text_display.viewport()):
+            if event.type() == QEvent.MouseButtonDblClick:
+                self._on_transcript_mouse_double_click(event)
+                return True
+            if event.type() == QEvent.MouseButtonPress:
+                self._on_transcript_mouse_press(event)
+                return True
+            if event.type() == QEvent.Wheel:
+                # Ctrl+wheel is left entirely to QTextEdit, which zooms the
+                # document font natively. Intercepting it here would silently
+                # remove that gesture -- the handler consumed every wheel
+                # event, so zoom was lost when paging was added.
+                if event.modifiers() & Qt.ControlModifier:
+                    return super().eventFilter(obj, event)
+                # Plain wheel pages the transcript window; it must not move the
+                # selection, so navigation and view stay independent.
+                if self._on_transcript_wheel(event):
+                    return True
+
         return super().eventFilter(obj, event)
 
     def _handle_waveform_shortcut(self, event):
@@ -3245,9 +3284,8 @@ CapsQual was engineered with the help of DeepSeek AI.
             f"{current_block['start_time']} --> {current_block['end_time']}"
         )
         
-        start_idx = max(0, self.current_block_index - self.context_blocks)
-        end_idx = min(len(self.srt_blocks), self.current_block_index + self.context_blocks + 1)
-        
+        start_idx, end_idx = self._window_visible_range()
+
         display_text = ""
         for i in range(start_idx, end_idx):
             block = self.srt_blocks[i]
@@ -3257,9 +3295,19 @@ CapsQual was engineered with the help of DeepSeek AI.
                 display_text += f">> {display_text_block}\n\n"
             else:
                 display_text += f"   {display_text_block}\n\n"
-        
+
+        # setPlainText() rebuilds the document and resets the scrollbar, and
+        # colorize_display() scrolls to the current segment. When only the
+        # selection changed (same window -- e.g. a mouse click) the rendered
+        # text is identical, so the previous scroll offset is restored at the
+        # very end of update_display(); otherwise the view snaps on every click.
+        previous_scroll = self.text_display.verticalScrollBar().value()
+        same_window = (getattr(self, '_last_rendered_window', None)
+                       == (start_idx, end_idx))
+
         self.text_display.setPlainText(display_text)
-        
+        self._last_rendered_window = (start_idx, end_idx)
+
         self.colorize_display()
         
         self.lbl_current.setText(f"Current: {self.current_block_index + 1}/{len(self.srt_blocks)}")
@@ -3280,6 +3328,275 @@ CapsQual was engineered with the help of DeepSeek AI.
 
         # Sync waveform viewer with the current block
         self._sync_waveform_with_current_block()
+
+        # Restore the scroll offset last: colorize_display() scrolls to the
+        # current segment, so restoring earlier would be immediately undone.
+        if same_window and previous_scroll:
+            self.text_display.verticalScrollBar().setValue(previous_scroll)
+
+    # ── Transcript display <-> segment mapping ───────────────────
+    #
+    # update_display() renders each segment as "<prefix> text\n\n", so the
+    # resulting QTextDocument alternates segment paragraph / blank spacer.
+    # A segment therefore occupies TWO document paragraphs, and parsing from
+    # the *end* of the text is the robust direction: the display may clip to
+    # a window around the current segment.
+    #
+    # Deriving start_idx by re-running the same max() call as update_display
+    # would be wrong whenever the window was clipped at the top, so the
+    # position is recovered from the document itself.
+
+    def _window_start_for(self, anchor_index):
+        """First segment index shown for a window centred on ``anchor_index``."""
+        if not self.srt_blocks:
+            return 0
+        return max(0, anchor_index - self.context_blocks)
+
+    def _sync_window_anchor(self):
+        """Re-centre the visible window on the selection.
+
+        Called only from keyboard navigation and explicit jumps -- NOT from
+        mouse selection. Centring on every click would make segments jump
+        under the cursor, which is disorienting when you are pointing at
+        something rather than walking through the transcript.
+        """
+        self._window_anchor_index = self.current_block_index
+
+    def _display_window_start_index(self):
+        """Index of the first segment currently shown in the transcript view.
+
+        The visible window is anchored by ``_window_anchor_index``, which is
+        kept separate from ``current_block_index`` so that clicking a segment
+        does not move the view. Every consumer of the window (rendering,
+        colourising, click mapping, scrolling) must use this, or they will
+        disagree about which segment is where.
+        """
+        anchor = getattr(self, '_window_anchor_index', None)
+        if anchor is None:
+            anchor = self.current_block_index
+        elif self.srt_blocks:
+            # Defensive clamp: blocks can be replaced wholesale (import, undo
+            # restore, project load) without every site remembering to reset
+            # the anchor. An out-of-range anchor would render an empty window.
+            anchor = max(0, min(anchor, len(self.srt_blocks) - 1))
+        return self._window_start_for(anchor)
+
+    def _window_visible_range(self):
+        """(start, end) segment indices currently rendered, end exclusive."""
+        start = self._display_window_start_index()
+        anchor = getattr(self, '_window_anchor_index', self.current_block_index)
+        if self.srt_blocks:
+            anchor = max(0, min(anchor, len(self.srt_blocks) - 1))
+        end = min(len(self.srt_blocks), anchor + self.context_blocks + 1)
+        return start, max(start, end)
+
+    def _segment_index_at_cursor(self, cursor):
+        """Map a cursor in the transcript view to a segment index, or None."""
+        if not self.srt_blocks:
+            return None
+        doc = self.text_display.document()
+        paragraph = cursor.blockNumber()
+        if paragraph < 0:
+            return None
+        start_idx = self._display_window_start_index()
+        if paragraph % 2 != 0:
+            # Clicked the blank spacer line -- attribute it to the segment above.
+            if paragraph == 0:
+                return None
+            paragraph -= 1
+        block_idx = start_idx + paragraph // 2
+        if not (0 <= block_idx < len(self.srt_blocks)):
+            return None
+        return block_idx
+
+    # ── Transcript display mouse handling ────────────────────────
+
+    def _on_transcript_mouse_press(self, event):
+        """Single click selects, double click plays, right click opens a menu."""
+        if event.button() == Qt.RightButton:
+            self._show_segment_context_menu(event.pos())
+            return
+        block_idx = self._segment_index_at_cursor(
+            self.text_display.cursorForPosition(event.pos()))
+        if block_idx is None:
+            return super().mousePressEvent(event)
+        self._select_segment(block_idx)
+
+    def _on_transcript_wheel(self, event):
+        """Page the transcript window with the mouse wheel.
+
+        Returns True when the wheel actually panned the window. The wheel is
+        consumed even at the ends so that scrolling the transcript never
+        bubbles up and scrolls an unrelated parent widget.
+        """
+        if not self.srt_blocks:
+            return False
+
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return False
+
+        # One wheel notch pans by a few segments, clamped to the transcript.
+        notches = delta / 120.0
+        step = max(1, int(round(abs(notches) * 3)))
+        direction = -1 if notches > 0 else 1
+        anchor = getattr(self, '_window_anchor_index', self.current_block_index)
+        new_anchor = anchor + direction * step
+        new_anchor = max(0, min(len(self.srt_blocks) - 1, new_anchor))
+        if new_anchor != anchor:
+            self._window_anchor_index = new_anchor
+            self.update_display()
+            # Land at the top of the new window so paging reads naturally
+            # downward rather than snapping to the middle.
+            self.text_display.verticalScrollBar().setValue(0)
+        event.accept()
+        return True
+
+    def _on_transcript_mouse_double_click(self, event):
+        if event.button() == Qt.LeftButton:
+            block_idx = self._segment_index_at_cursor(
+                self.text_display.cursorForPosition(event.pos()))
+            if block_idx is not None:
+                self._select_segment(block_idx)
+                self.play_from_current_segment()
+
+    def _select_segment(self, block_idx, recenter=False):
+        """Make ``block_idx`` the current segment.
+
+        ``recenter`` is False for mouse selection: the window anchor is left
+        alone so the text does not shift under the cursor. Keyboard navigation
+        goes through ``_sync_window_anchor()`` instead.
+        """
+        if not (0 <= block_idx < len(self.srt_blocks)):
+            return
+        if block_idx == self.current_block_index:
+            return
+        self.current_block_index = block_idx
+        if recenter:
+            self._sync_window_anchor()
+        elif not self._segment_is_visible(block_idx):
+            # Clicked a segment the current window does not contain (possible
+            # after the window was scrolled). Re-anchor so it renders, but keep
+            # the scroll position steady instead of jumping to centre.
+            self._sync_window_anchor()
+        self.update_display()
+
+    def _segment_is_visible(self, block_idx):
+        start, end = self._window_visible_range()
+        return start <= block_idx < end
+
+    def _show_segment_context_menu(self, pos):
+        """Right-click menu for the segment under the given viewport point."""
+        block_idx = self._segment_index_at_cursor(
+            self.text_display.cursorForPosition(pos))
+        if block_idx is None:
+            return
+        self._select_segment(block_idx)
+
+        menu = QMenu(self.text_display)
+        edit_action = menu.addAction("Edit")
+        delete_action = menu.addAction("Delete")
+        menu.addSeparator()
+        split_action = menu.addAction("Split")
+        merge_action = menu.addAction("Merge with following")
+        menu.addSeparator()
+        copy_action = menu.addAction("Copy")
+
+        # Merge needs a following segment; disabling is clearer than a no-op.
+        merge_action.setEnabled(block_idx < len(self.srt_blocks) - 1)
+
+        chosen = menu.exec_(self.text_display.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen is edit_action:
+            self.edit_current_block()
+        elif chosen is delete_action:
+            self.delete_current_block()
+        elif chosen is split_action:
+            self.split_current_block()
+        elif chosen is merge_action:
+            self.merge_with_next()
+        elif chosen is copy_action:
+            self.copy_current_block_text()
+
+    def copy_current_block_text(self):
+        """Copy the current segment's raw text (without the display marker)."""
+        if not self.srt_blocks:
+            return
+        block = self.srt_blocks[self.current_block_index]
+        QApplication.clipboard().setText(block.get('raw_text', ''))
+
+    def delete_current_block(self):
+        """Delete the current segment, confirming once per session.
+
+        ``overlap_info['prev_block_idx']`` stores a **list position**, and the
+        generators index ``transcript.blocks`` with it directly. Deleting a
+        segment without adjusting those references would point overlaps at the
+        wrong segment (or out of range), so they are rewritten here.
+        """
+        if not self.srt_blocks:
+            return
+        if not (0 <= self.current_block_index < len(self.srt_blocks)):
+            return
+
+        if not self.skip_delete_confirmation:
+            preview = self.srt_blocks[self.current_block_index].get(
+                'raw_text', '')[:200]
+            dialog = DeleteSegmentDialog(preview, self)
+            if dialog.exec_() != QDialog.Accepted:
+                return
+            if dialog.dont_ask_again():
+                self.skip_delete_confirmation = True
+
+        self.push_undo()
+        removed_at = self.current_block_index
+        del self.srt_blocks[removed_at]
+        self._reindex_overlap_refs(removed_at)
+        self._refresh_turn_start_at(removed_at)
+
+        if self.srt_blocks:
+            # Select the segment that took the deleted one's place, or the new
+            # last segment if we deleted the final one.
+            self.current_block_index = min(removed_at,
+                                           len(self.srt_blocks) - 1)
+        else:
+            self.current_block_index = 0
+
+        self.update_display()
+        self.mark_unsaved_changes()
+
+    def _refresh_turn_start_at(self, index):
+        """Recompute ``is_turn_start`` for one segment after a structural edit.
+
+        Deleting a segment can join two segments that were not adjacent
+        before, which changes whether the survivor starts a new speaker turn.
+        """
+        if not (0 <= index < len(self.srt_blocks)):
+            return
+        block = self.srt_blocks[index]
+        if index == 0:
+            block['is_turn_start'] = True
+            return
+        prev_speaker = self.srt_blocks[index - 1].get('speaker')
+        block['is_turn_start'] = not (
+            prev_speaker is not None and prev_speaker == block.get('speaker')
+        )
+
+    def _reindex_overlap_refs(self, removed_at):
+        """Fix ``prev_block_idx`` after a segment was removed at ``removed_at``."""
+        for block in self.srt_blocks:
+            info = block.get('overlap_info')
+            if not isinstance(info, dict):
+                continue
+            idx = info.get('prev_block_idx')
+            if idx is None:
+                continue
+            if idx == removed_at:
+                # The segment the overlap pointed at is gone; drop the link
+                # rather than silently re-pointing it at a different speaker.
+                info['prev_block_idx'] = None
+            elif idx > removed_at:
+                info['prev_block_idx'] = idx - 1
 
     def _display_block_paragraph(self, block_idx, start_idx):
         """Return the QTextDocument paragraph index for a segment in transcript display."""
@@ -3303,10 +3620,10 @@ CapsQual was engineered with the help of DeepSeek AI.
         
         format_normal = QTextCharFormat()
         cursor.setCharFormat(format_normal)
-        
-        start_idx = max(0, self.current_block_index - self.context_blocks)
-        
-        for i in range(start_idx, min(len(self.srt_blocks), self.current_block_index + self.context_blocks + 1)):
+
+        start_idx, end_idx = self._window_visible_range()
+
+        for i in range(start_idx, end_idx):
             block = self.srt_blocks[i]
             if block['speaker'] is not None and block['speaker'] < len(self.speaker_colors):
                 color = self.speaker_colors[block['speaker']]
@@ -3333,9 +3650,17 @@ CapsQual was engineered with the help of DeepSeek AI.
         
         self.scroll_to_current_block()
     
-    def scroll_to_current_block(self):
-        start_idx = max(0, self.current_block_index - self.context_blocks)
-        paragraph_idx = self._display_block_paragraph(self.current_block_index, start_idx)
+    def scroll_to_current_block(self, center=True):
+        """Scroll the view to the current segment.
+
+        ``center`` places the segment in the middle of the viewport, which is
+        what keyboard walking wants. Mouse selection passes ``center=False``
+        so a click never yanks the text out from under the pointer -- at most
+        it nudges the view enough to keep the segment fully visible.
+        """
+        start_idx = self._display_window_start_index()
+        paragraph_idx = self._display_block_paragraph(
+            self.current_block_index, start_idx)
         doc_block = self.text_display.document().findBlockByNumber(paragraph_idx)
         if not doc_block.isValid():
             return
@@ -3343,16 +3668,30 @@ CapsQual was engineered with the help of DeepSeek AI.
         cursor = QTextCursor(doc_block)
         cursor.setPosition(doc_block.position())
         self.text_display.setTextCursor(cursor)
-        self.text_display.ensureCursorVisible()
+
+        if not center:
+            self.text_display.ensureCursorVisible()
+            return
+
+        # Centre the block vertically within the viewport.
+        scrollbar = self.text_display.verticalScrollBar()
+        doc = self.text_display.document()
+        rect = doc.documentLayout().blockBoundingRect(doc_block)
+        target = int(rect.center().y() - self.text_display.viewport().height() / 2)
+        scrollbar.setValue(max(scrollbar.minimum(),
+                               min(scrollbar.maximum(), target)))
         
     def previous_block(self):
         if self.current_block_index > 0:
             self.current_block_index -= 1
+            # Keyboard navigation re-centres the window on the selection.
+            self._sync_window_anchor()
             self.update_display()
-            
+
     def next_block(self):
         if self.current_block_index < len(self.srt_blocks) - 1:
             self.current_block_index += 1
+            self._sync_window_anchor()
             self.update_display()
             
     def _auto_detect_speakers(self):
@@ -3524,6 +3863,7 @@ CapsQual was engineered with the help of DeepSeek AI.
             next_index = (start_index + i) % len(self.srt_blocks)
             if self.srt_blocks[next_index]['speaker'] is None:
                 self.current_block_index = next_index
+                self._sync_window_anchor()
                 self.update_display()
                 return
         
@@ -4587,6 +4927,8 @@ CapsQual was engineered with the help of DeepSeek AI.
             block_idx = int(match.group(1)) - 1
             if 0 <= block_idx < len(self.srt_blocks):
                 self.current_block_index = block_idx
+                # An explicit jump should bring the segment into view.
+                self._sync_window_anchor()
                 self.update_display()
 
     def save_project(self, force_save_as=False):

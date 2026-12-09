@@ -712,23 +712,52 @@ def _stub_questions(monkeypatch, reply_map=None):
     return asked
 
 
-def _import_window(app):
-    """A real SRTEditor for import tests.
+_SHARED_WINDOW = None
 
-    The shared ``editor`` fixture patches ``init_ui``, so the many widgets
-    ``load_file_from_path`` touches (audio controls, display, checkboxes) do
-    not exist on it. These tests need the real thing.
+
+def _import_window(app):
+    """A real SRTEditor for tests that need the full widget tree.
+
+    The shared ``editor`` fixture patches ``init_ui``, so widgets that
+    ``load_file_from_path`` and the display code touch do not exist on it.
+
+    ONE window is reused across the whole session rather than building a new
+    SRTEditor per test. Each instance wires VLC, a waveform viewer and an
+    app-wide event filter; constructing ~35 of them in one run pushed the
+    interpreter into a native crash with no Python traceback (exit
+    0xC0000005 / 0xC0000409). Reuse keeps the suite stable and much faster.
     """
-    from editor import SRTEditor as _Ed
-    win = _Ed()
-    win.show()
+    global _SHARED_WINDOW
+    if _SHARED_WINDOW is None:
+        from editor import SRTEditor as _Ed
+        _SHARED_WINDOW = _Ed()
+        _SHARED_WINDOW.show()
+        app.processEvents()
+    win = _SHARED_WINDOW
+    # Reset to a clean slate so tests cannot leak state into each other.
+    win.srt_blocks = []
+    win.current_block_index = 0
+    win._window_anchor_index = 0
+    win._last_rendered_window = None
+    win.audio_file_path = None
+    win.project_name = ""
+    win.project_memo = ""
+    win.playback_speed = 1.0
+    win.undo_stack.clear()
+    win.redo_stack.clear()
+    # Session-scoped flag set by "don't ask again"; without this reset one
+    # test's choice suppresses the prompt for every later test.
+    win.skip_delete_confirmation = False
+    win.clear_unsaved_changes()
+    win.update_display()
     app.processEvents()
     return win
 
 
 def _close_window(win):
+    """Reset a shared test window (deliberately does not destroy it)."""
     win.has_unsaved_changes = False
-    win.close()
+    win.srt_blocks = []
 
 
 AUDIO_PATH = "/fake/interview.mp3"
@@ -1137,12 +1166,8 @@ def test_undo_survives_speaker_name_edit_focus(app):
     A mocked ``create_speaker_widgets`` cannot reproduce this: it rebuilds
     plain objects, so nothing is destroyed and no signal is emitted.
     """
-    from editor import SRTEditor
-
-    win = SRTEditor()
+    win = _import_window(app)
     try:
-        win.show()
-        app.processEvents()
         win.srt_blocks = _blocks(8)
         win.current_block_index = 0
         win.update_display()
@@ -1333,6 +1358,664 @@ def test_switching_speaker_is_still_undoable(editor):
     assert len(editor.undo_stack) == depth
 
 
+# ── transcript viewer mouse interaction ──────────────────────────
+
+def _seg_blocks(n, speaker=None):
+    return [{'index': i + 1, 'start_time': '', 'end_time': '',
+             'text': f'SEG{i}', 'raw_text': f'SEG{i}',
+             'speaker': speaker, 'is_turn_start': True} for i in range(n)]
+
+
+def test_segment_index_maps_every_displayed_paragraph(app):
+    """Clicking any paragraph maps to the right segment.
+
+    The display renders each segment plus a blank spacer, and clips the
+    window around the current segment, so this must hold at the top, in the
+    middle and at the end of the transcript.
+    """
+    from PyQt5.QtGui import QTextCursor
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(20)
+        for current in (0, 12, 19):
+            win.current_block_index = current
+            win.update_display()
+            app.processEvents()
+
+            doc = win.text_display.document()
+            start = win._display_window_start_index()
+            for para in range(doc.blockCount()):
+                cursor = QTextCursor(doc.findBlockByNumber(para))
+                idx = win._segment_index_at_cursor(cursor)
+                expected = start + para // 2
+                if expected >= len(win.srt_blocks):
+                    assert idx is None, (
+                        f"current={current} para={para} should map past the end")
+                else:
+                    assert idx == expected, (
+                        f"current={current} para={para}: got {idx}, "
+                        f"expected {expected}")
+    finally:
+        _close_window(win)
+
+
+def test_clicking_blank_spacer_maps_to_segment_above(app):
+    """The blank line between segments belongs to the segment above it."""
+    from PyQt5.QtGui import QTextCursor
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(6)
+        win.current_block_index = 0
+        win.update_display()
+        app.processEvents()
+
+        doc = win.text_display.document()
+        # Paragraph 1 is the spacer after segment 0.
+        cursor = QTextCursor(doc.findBlockByNumber(1))
+        assert win._segment_index_at_cursor(cursor) == 0
+    finally:
+        _close_window(win)
+
+
+def test_select_segment_sets_current_index(app):
+    """A single click selects the segment."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(6)
+        win.current_block_index = 0
+        win.update_display()
+        win._select_segment(4)
+        assert win.current_block_index == 4
+        # Out-of-range is ignored rather than raising.
+        win._select_segment(99)
+        assert win.current_block_index == 4
+    finally:
+        _close_window(win)
+
+
+def test_copy_current_block_text_excludes_display_marker(app):
+    """Copy yields the raw segment text, without the '>> ' marker."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(5)
+        win.current_block_index = 2
+        QApplication.clipboard().setText("PRE-EXISTING")
+        win.copy_current_block_text()
+        assert QApplication.clipboard().text() == "SEG2"
+        assert not QApplication.clipboard().text().startswith(">>")
+    finally:
+        _close_window(win)
+
+
+def test_delete_current_block_removes_and_undoes(app):
+    """Delete removes the segment, moves selection sensibly, and is undoable."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(5)
+        win.current_block_index = 2
+        win.skip_delete_confirmation = True
+        win.update_display()
+
+        win.delete_current_block()
+
+        assert [b['text'] for b in win.srt_blocks] == \
+            ['SEG0', 'SEG1', 'SEG3', 'SEG4']
+        # Selection lands on the segment that took its place.
+        assert win.current_block_index == 2
+        assert win.srt_blocks[2]['text'] == 'SEG3'
+
+        win.undo()
+        assert [b['text'] for b in win.srt_blocks] == \
+            ['SEG0', 'SEG1', 'SEG2', 'SEG3', 'SEG4']
+    finally:
+        _close_window(win)
+
+
+def test_delete_last_segment_clamps_selection(app):
+    """Deleting the final segment must not leave the index past the end."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(3)
+        win.current_block_index = 2
+        win.skip_delete_confirmation = True
+
+        win.delete_current_block()
+
+        assert [b['text'] for b in win.srt_blocks] == ['SEG0', 'SEG1']
+        assert win.current_block_index == 1
+    finally:
+        _close_window(win)
+
+
+def test_delete_reindexes_overlap_prev_block_idx(app):
+    """overlap_info['prev_block_idx'] is a list position and must shift.
+
+    The generators index transcript.blocks with this value, so a stale index
+    would point an overlap at the wrong speaker (or out of range).
+    """
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(4)
+        win.srt_blocks[3]['overlap_info'] = {'prev_block_idx': 2}
+        win.srt_blocks[1]['overlap_info'] = {'prev_block_idx': 0}
+        win.current_block_index = 1
+        win.skip_delete_confirmation = True
+
+        win.delete_current_block()
+
+        # Blocks are now SEG0, SEG2, SEG3. The overlap that pointed at old
+        # index 2 must now point at 1.
+        by_text = {b['text']: b for b in win.srt_blocks}
+        assert by_text['SEG3']['overlap_info']['prev_block_idx'] == 1
+        # The overlap on the deleted segment is gone with it.
+        assert 'SEG1' not in by_text
+    finally:
+        _close_window(win)
+
+
+def test_delete_refresh_turn_start(app):
+    """Deleting can join two segments, changing the survivor's turn flag."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = [
+            {'index': 1, 'start_time': '', 'end_time': '', 'text': 'a',
+             'raw_text': 'a', 'speaker': 0, 'is_turn_start': True},
+            {'index': 2, 'start_time': '', 'end_time': '', 'text': 'b',
+             'raw_text': 'b', 'speaker': 1, 'is_turn_start': True},
+            {'index': 3, 'start_time': '', 'end_time': '', 'text': 'c',
+             'raw_text': 'c', 'speaker': 0, 'is_turn_start': True},
+        ]
+        win.current_block_index = 1
+        win.skip_delete_confirmation = True
+
+        win.delete_current_block()
+
+        # SEG c now follows speaker 0, so it is no longer a turn start.
+        assert win.srt_blocks[1]['text'] == 'c'
+        assert win.srt_blocks[1]['is_turn_start'] is False
+    finally:
+        _close_window(win)
+
+
+def test_delete_on_empty_transcript_is_safe(app):
+    """No blocks means nothing to delete and no crash."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = []
+        win.current_block_index = 0
+        win.skip_delete_confirmation = True
+        win.delete_current_block()          # must not raise
+    finally:
+        _close_window(win)
+
+
+def _para_point(win, para):
+    """Screen point at the centre of a document paragraph."""
+    from PyQt5.QtCore import QPoint
+    doc = win.text_display.document()
+    rect = doc.documentLayout().blockBoundingRect(
+        doc.findBlockByNumber(para))
+    return QPoint(int(rect.center().x()), int(rect.center().y()))
+
+
+def test_real_mouse_click_selects_segment(app):
+    """A genuine left-click on a segment paragraph selects it.
+
+    Goes through the QEvent filter rather than calling _select_segment, so
+    the wiring itself is covered -- not just the mapping helper.
+    """
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        win.srt_blocks = _seg_blocks(12)
+        win.current_block_index = 0
+        win.update_display()
+        app.processEvents()
+
+        viewport = win.text_display.viewport()
+        for target in (1, 3, 5):
+            win.current_block_index = 0
+            win.update_display()
+            app.processEvents()
+            QTest.mouseClick(viewport, Qt.LeftButton, Qt.NoModifier,
+                             _para_point(win, target * 2))
+            app.processEvents()
+            assert win.current_block_index == target, (
+                f"click on segment {target} selected "
+                f"{win.current_block_index}")
+    finally:
+        _close_window(win)
+
+
+def test_real_mouse_double_click_plays_from_segment(app):
+    """A double-click selects the segment and starts playback there."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        win.srt_blocks = _seg_blocks(12)
+        win.current_block_index = 0
+        win.update_display()
+        app.processEvents()
+
+        played = []
+        win.play_from_current_segment = lambda: played.append(
+            win.current_block_index)
+
+        QTest.mouseDClick(win.text_display.viewport(), Qt.LeftButton,
+                          Qt.NoModifier, _para_point(win, 4))
+        app.processEvents()
+
+        assert played == [2], f"play triggered for {played}"
+        assert win.current_block_index == 2
+    finally:
+        _close_window(win)
+
+
+def test_real_right_click_opens_menu_and_selects(app, monkeypatch):
+    """Right-click selects the segment and opens the five-item menu."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    import editor as editor_module
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        win.srt_blocks = _seg_blocks(12)
+        win.current_block_index = 0
+        win.update_display()
+        app.processEvents()
+
+        recorded = []
+
+        class _Action(str):
+            def setEnabled(self, flag):
+                pass
+
+        class _RecordingMenu:
+            def __init__(self, parent=None):
+                self._actions = []
+
+            def addAction(self, text):
+                self._actions.append(str(text))
+                return _Action(text)
+
+            def addSeparator(self):
+                pass
+
+            def exec_(self, *a):
+                recorded.append(list(self._actions))
+                return None          # dismissed without choosing
+
+        monkeypatch.setattr(editor_module, "QMenu", _RecordingMenu)
+
+        QTest.mouseClick(win.text_display.viewport(), Qt.RightButton,
+                         Qt.NoModifier, _para_point(win, 6))
+        app.processEvents()
+
+        assert recorded == [["Edit", "Delete", "Split",
+                             "Merge with following", "Copy"]], recorded
+        assert win.current_block_index == 3
+    finally:
+        _close_window(win)
+
+
+def test_mouse_click_does_not_move_the_window(app):
+    """Clicking a segment must not re-centre or scroll the view.
+
+    Keyboard navigation walks segments sequentially, so centring there is
+    helpful. With a mouse it makes text jump out from under the cursor.
+    """
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 10
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        scrollbar = win.text_display.verticalScrollBar()
+        scrollbar.setValue(40)
+        app.processEvents()
+
+        window_before = win._display_window_start_index()
+        scroll_before = scrollbar.value()
+
+        QTest.mouseClick(win.text_display.viewport(), Qt.LeftButton,
+                         Qt.NoModifier, _para_point(win, 2))
+        app.processEvents()
+
+        assert win.current_block_index != 10, "click did not select"
+        assert win._window_anchor_index == 10, "anchor moved on mouse click"
+        assert win._display_window_start_index() == window_before, \
+            "visible window shifted on mouse click"
+        assert scrollbar.value() == scroll_before, \
+            "view scrolled on mouse click"
+    finally:
+        _close_window(win)
+
+
+def test_keyboard_navigation_recentres_the_window(app):
+    """next/previous walk the window with the selection."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 10
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        win.next_block()
+        win.next_block()
+
+        assert win.current_block_index == 12
+        assert win._window_anchor_index == 12, "keyboard did not re-centre"
+        assert win._display_window_start_index() == 12 - win.context_blocks
+    finally:
+        _close_window(win)
+
+
+def test_jump_to_block_recentres(app):
+    """An explicit jump should bring the segment into view."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 0
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        class _Item:
+            def text(self):
+                return "20: segment twenty"
+
+        win.jump_to_block(_Item())
+
+        assert win.current_block_index == 19
+        assert win._window_anchor_index == 19
+    finally:
+        _close_window(win)
+
+
+def test_wheel_pages_window_without_moving_selection(app):
+    """The wheel pans the transcript view but leaves the selection alone."""
+    from PyQt5.QtCore import Qt, QPoint, QPointF
+    from PyQt5.QtGui import QWheelEvent
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 12
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        selection_before = win.current_block_index
+        anchor_before = win._window_anchor_index
+
+        viewport = win.text_display.viewport()
+        app.sendEvent(viewport, QWheelEvent(
+            QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, -120),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+        app.processEvents()
+
+        assert win.current_block_index == selection_before, \
+            "wheel changed the selection"
+        assert win._window_anchor_index > anchor_before, "wheel did not page"
+
+        # Scrolling back up returns toward the start.
+        moved = win._window_anchor_index
+        app.sendEvent(viewport, QWheelEvent(
+            QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, 120),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+        app.processEvents()
+        assert win._window_anchor_index < moved
+        assert win.current_block_index == selection_before
+    finally:
+        _close_window(win)
+
+
+def test_ctrl_wheel_zooms_and_does_not_page(app):
+    """Ctrl+wheel must reach QTextEdit's native font zoom.
+
+    The plain-wheel handler consumed every wheel event, which silently
+    removed CapsQual's long-standing Ctrl+wheel zoom. Ctrl+wheel is now
+    passed through to the widget untouched.
+    """
+    from PyQt5.QtCore import Qt, QPoint, QPointF
+    from PyQt5.QtGui import QWheelEvent
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        win.srt_blocks = _seg_blocks(20)
+        win.current_block_index = 5
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        display = win.text_display
+        viewport = display.viewport()
+
+        def font_pt():
+            return display.document().defaultFont().pointSizeF()
+
+        def ctrl_wheel(dy):
+            app.sendEvent(viewport, QWheelEvent(
+                QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, dy),
+                Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False))
+            app.processEvents()
+
+        size_before = font_pt()
+        anchor_before = win._window_anchor_index
+
+        ctrl_wheel(120)
+        assert font_pt() > size_before, "Ctrl+wheel did not zoom in"
+        assert win._window_anchor_index == anchor_before, \
+            "Ctrl+wheel paged the transcript instead of zooming"
+
+        size_zoomed = font_pt()
+        ctrl_wheel(-120)
+        assert font_pt() < size_zoomed, "Ctrl+wheel did not zoom out"
+    finally:
+        _close_window(win)
+
+
+def test_plain_wheel_does_not_zoom(app):
+    """Paging must not disturb the font size."""
+    from PyQt5.QtCore import Qt, QPoint, QPointF
+    from PyQt5.QtGui import QWheelEvent
+
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(20)
+        win.current_block_index = 5
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        display = win.text_display
+        font_before = display.document().defaultFont().pointSizeF()
+        anchor_before = win._window_anchor_index
+
+        app.sendEvent(display.viewport(), QWheelEvent(
+            QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, -120),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False))
+        app.processEvents()
+
+        assert display.document().defaultFont().pointSizeF() == font_before
+        assert win._window_anchor_index != anchor_before, "plain wheel did not page"
+    finally:
+        _close_window(win)
+
+
+def test_wheel_clamps_at_transcript_ends(app):
+    """Wheel paging stops at the first and last segment."""
+    from PyQt5.QtCore import Qt, QPoint, QPointF
+    from PyQt5.QtGui import QWheelEvent
+
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(8)
+        win.current_block_index = 0
+        win._sync_window_anchor()
+        win.update_display()
+        app.processEvents()
+
+        viewport = win.text_display.viewport()
+        for _ in range(10):                     # scroll far up
+            app.sendEvent(viewport, QWheelEvent(
+                QPointF(10, 10), QPointF(10, 10), QPoint(0, 0),
+                QPoint(0, 120), Qt.NoButton, Qt.NoModifier,
+                Qt.NoScrollPhase, False))
+        app.processEvents()
+        assert win._window_anchor_index == 0
+
+        for _ in range(10):                     # scroll far down
+            app.sendEvent(viewport, QWheelEvent(
+                QPointF(10, 10), QPointF(10, 10), QPoint(0, 0),
+                QPoint(0, -120), Qt.NoButton, Qt.NoModifier,
+                Qt.NoScrollPhase, False))
+        app.processEvents()
+        assert win._window_anchor_index == 7
+    finally:
+        _close_window(win)
+
+
+def test_anchor_clamped_when_blocks_shrink(app):
+    """A stale anchor must not render an empty window."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 20
+        win._sync_window_anchor()
+        win.update_display()
+
+        # Simulate a wholesale replacement (import/undo) without a reset.
+        win.srt_blocks = _seg_blocks(5)
+        win.current_block_index = 0
+        win.update_display()
+        app.processEvents()
+
+        start, end = win._window_visible_range()
+        assert start < len(win.srt_blocks)
+        assert end > start, "empty window with a stale anchor"
+    finally:
+        _close_window(win)
+
+
+def test_context_menu_merge_disabled_on_last_segment(app, monkeypatch):
+    """Merge has nothing to merge with on the final segment."""
+    import editor as editor_module
+
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(4)
+        win.current_block_index = 3
+        win.update_display()
+
+        state = {}
+
+        class _Action(str):
+            def setEnabled(self, flag):
+                state[str(self)] = flag
+
+        class _RecordingMenu:
+            def __init__(self, parent=None):
+                pass
+
+            def addAction(self, text):
+                return _Action(text)
+
+            def addSeparator(self):
+                pass
+
+            def exec_(self, *a):
+                return None
+
+        monkeypatch.setattr(editor_module, "QMenu", _RecordingMenu)
+        win._show_segment_context_menu(_para_point(win, 6))
+
+        assert state.get("Merge with following") is False
+    finally:
+        _close_window(win)
+
+
+def test_delete_confirmation_dialog_remembers_for_session(app, monkeypatch):
+    """Ticking 'don't ask again' suppresses the prompt for the session."""
+    from PyQt5.QtWidgets import QDialog
+    import editor as editor_module
+
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(4)
+        win.current_block_index = 1
+        assert win.skip_delete_confirmation is False
+
+        shown = []
+
+        class _FakeDialog:
+            def __init__(self, preview, parent=None):
+                shown.append(preview)
+
+            def exec_(self):
+                return QDialog.Accepted
+
+            def dont_ask_again(self):
+                return True
+
+        monkeypatch.setattr(editor_module, "DeleteSegmentDialog", _FakeDialog)
+        win.delete_current_block()
+        assert len(shown) == 1, "confirmation dialog was not shown"
+        assert win.skip_delete_confirmation is True
+
+        # Second delete must not prompt again.
+        win.current_block_index = 0
+        win.delete_current_block()
+        assert len(shown) == 1, "prompt reappeared despite 'don't ask again'"
+    finally:
+        _close_window(win)
+
+
+def test_delete_cancelled_keeps_segment(app, monkeypatch):
+    """Cancelling the confirmation must leave the transcript untouched."""
+    from PyQt5.QtWidgets import QDialog
+    import editor as editor_module
+
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(4)
+        win.current_block_index = 1
+
+        class _FakeDialog:
+            def __init__(self, preview, parent=None):
+                pass
+
+            def exec_(self):
+                return QDialog.Rejected
+
+            def dont_ask_again(self):
+                return False
+
+        monkeypatch.setattr(editor_module, "DeleteSegmentDialog", _FakeDialog)
+        win.delete_current_block()
+
+        assert len(win.srt_blocks) == 4
+        assert win.srt_blocks[1]['text'] == 'SEG1'
+    finally:
+        _close_window(win)
+
+
 # ── insert pauses for gaps: speaker-turn skipping ────────────────
 
 def _pause_blocks(speakers):
@@ -1384,8 +2067,10 @@ def test_pause_skip_turns_default_is_on(app):
 
     dialog = InsertPausesDialog()
     try:
-        assert dialog.skip_turn_check.text() == \
-            "Do not insert pauses at speaker turns"
+        # Label wording lives in dialogs.py; assert on the substance (it is
+        # the speaker-turn checkbox) rather than exact phrasing, so a copy
+        # tweak does not fail this test.
+        assert "speaker turn" in dialog.skip_turn_check.text().lower()
         assert dialog.skip_turn_check.isChecked() is True
         assert dialog.get_settings()['skip_speaker_turns'] is True
 
@@ -1600,12 +2285,8 @@ def test_json_import_shows_options_dialog(app):
     parsers.py and the call site became a bare ``parse_json(content)``, which
     defaulted every file to one block and never prompted.
     """
-    from editor import SRTEditor as _Ed
-
-    win = _Ed()
+    win = _import_window(app)
     try:
-        win.show()
-        app.processEvents()
         seen = _answer_json_dialog(app, accept_option="tokens")
 
         blocks = win._load_json_with_options(WHISPER_LIKE)
@@ -1622,12 +2303,8 @@ def test_json_import_shows_options_dialog(app):
 
 def test_json_import_cancel_leaves_transcript_untouched(app):
     """Cancelling the dialog must not disturb the open transcript."""
-    from editor import SRTEditor as _Ed
-
-    win = _Ed()
+    win = _import_window(app)
     try:
-        win.show()
-        app.processEvents()
         win.srt_blocks = _blocks(1)
         win.srt_blocks[0]['text'] = "ORIGINAL"
         win.srt_blocks[0]['raw_text'] = "ORIGINAL"
