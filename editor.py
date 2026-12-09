@@ -227,7 +227,15 @@ class SRTEditor(QMainWindow):
         self.jump_to_time()
     
     def update_splash(self, message):
-        """Update splash screen message if splash exists."""
+        """Update splash screen message if splash exists.
+
+        Only meaningful during startup. ``self.splash`` is cleared once the
+        window is shown (see ``main.py``), because ``QApplication.processEvents()``
+        below re-enters the event loop — and this method is reachable from
+        inside the undo path via ``setup_shortcuts()``. Pumping events from
+        within another event handler nests the loop and invites re-entrancy
+        crashes when the key that triggered it is autorepeating.
+        """
         if self.splash:
             self.splash.showMessage(message, Qt.AlignBottom | Qt.AlignCenter, Qt.black)
             QApplication.processEvents()  # ensure UI updates
@@ -909,16 +917,43 @@ class SRTEditor(QMainWindow):
         self.update_undo_redo_actions()
 
     def _restore_state(self, state):
-        """Restore a saved state and refresh the UI."""
+        """Restore a saved state and refresh the UI.
+
+        Rebuilds as little as possible. Rebuilding the speaker widgets on
+        every undo was actively harmful: ``create_speaker_widgets()`` destroys
+        the name ``QLineEdit``, which emits ``editingFinished``, which calls
+        ``rename_speaker()``, which called ``push_undo()`` -- so each undo
+        re-pushed the state it had just undone and cleared the redo stack.
+        The undo appeared to do nothing. Only rebuild when the speaker list
+        actually changed.
+        """
+        speaker_count_changed = len(state['speakers']) != len(self.speakers)
+
         self.srt_blocks = state['blocks']
         self.current_block_index = state['current_index']
         self.speakers = state['speakers']
-        self.speaker_count_label.setText(str(len(self.speakers)))
+
+        # Keep speaker_colors in step with the restored speaker list; it is
+        # not part of the undo snapshot, so a shrunken list would leave it
+        # longer than self.speakers and desync the colour/name rows.
+        self._rebuild_speaker_colors()
+
+        if speaker_count_changed:
+            self.speaker_count_label.setText(str(len(self.speakers)))
+            self.create_speaker_widgets()
+            self.setup_shortcuts()
+
         self.update_display()
-        self.create_speaker_widgets()
-        self.setup_shortcuts()
         self.update_speaker_buttons()
         self.mark_unsaved_changes()
+
+    def _rebuild_speaker_colors(self):
+        """Resize speaker_colors to match the current speaker list."""
+        self.speaker_colors = [
+            self.speaker_color_palette[i]
+            if i < len(self.speaker_color_palette) else QColor(200, 200, 200)
+            for i in range(len(self.speakers))
+        ]
 
     def update_undo_redo_actions(self):
         """Enable/disable Undo/Redo menu items based on stack emptiness."""
@@ -2505,12 +2540,22 @@ CapsQual was engineered with the help of DeepSeek AI.
             })
 
     def rename_speaker(self, speaker_idx):
+        # editingFinished also fires when the widget is destroyed or loses
+        # focus without the user editing anything. Recording an undo step for
+        # an unchanged name would re-push the state a running undo just
+        # reverted -- and it wiped the redo stack. Peek instead of push:
+        # compare first, and only record real renames.
+        if speaker_idx >= len(self.speakers):
+            return
+        if speaker_idx >= len(self.speaker_widgets):
+            return
         new_name = self.speaker_widgets[speaker_idx]['name_edit'].text()
-        if speaker_idx < len(self.speakers) and self.speakers[speaker_idx] != new_name:
-            self.push_undo()
-            self.speakers[speaker_idx] = new_name
-            self.update_display()
-            self.mark_unsaved_changes()
+        if self.speakers[speaker_idx] == new_name:
+            return
+        self.push_undo()
+        self.speakers[speaker_idx] = new_name
+        self.update_display()
+        self.mark_unsaved_changes()
 
     def count_blocks_for_speaker(self, speaker_idx):
         """Count how many blocks are assigned to a specific speaker"""
@@ -3291,32 +3336,52 @@ CapsQual was engineered with the help of DeepSeek AI.
     def assign_speaker(self, speaker_idx):
         if not self.srt_blocks or speaker_idx >= len(self.speakers):
             return
-        self.push_undo()
-            
+        if speaker_idx < 0:
+            return
+        if not (0 <= self.current_block_index < len(self.srt_blocks)):
+            # A stale index (e.g. after undo restored a shorter block list)
+            # would otherwise raise IndexError on the line below.
+            return
+
         current_block = self.srt_blocks[self.current_block_index]
-        current_block['speaker'] = speaker_idx
-        
-        is_turn_start = True
-        if self.current_block_index > 0:
-            prev_block = self.srt_blocks[self.current_block_index - 1]
-            if prev_block['speaker'] == speaker_idx:
-                is_turn_start = False
-        
-        current_block['is_turn_start'] = is_turn_start
-        
-        for i in range(self.current_block_index + 1, len(self.srt_blocks)):
-            if self.srt_blocks[i]['speaker'] == speaker_idx:
-                self.srt_blocks[i]['is_turn_start'] = False
-            else:
-                break
-        
+        already_assigned = current_block.get('speaker') == speaker_idx
+
+        # Only record an undo step when something would actually change.
+        #
+        # Holding a speaker key down makes it autorepeat: once the selection
+        # reaches the bottom, every further keypress re-assigns the last block
+        # to the speaker it already has. Pushing undo for each of those filled
+        # the stack with identical snapshots, so pressing Ctrl+Z restored a
+        # state indistinguishable from the current one -- undo looked broken.
+        # The navigation below still runs, so the selection keeps moving.
+        if not already_assigned:
+            self.push_undo()
+            current_block['speaker'] = speaker_idx
+
+            is_turn_start = True
+            if self.current_block_index > 0:
+                prev_block = self.srt_blocks[self.current_block_index - 1]
+                if prev_block['speaker'] == speaker_idx:
+                    is_turn_start = False
+
+            current_block['is_turn_start'] = is_turn_start
+
+            for i in range(self.current_block_index + 1, len(self.srt_blocks)):
+                if self.srt_blocks[i]['speaker'] == speaker_idx:
+                    self.srt_blocks[i]['is_turn_start'] = False
+                else:
+                    break
+
         # Update the unassigned list immediately
-        self.update_unassigned_list()  # We'll create this helper method
-        
+        self.update_unassigned_list()
+
         if not (self.is_playing and self.auto_sync_enabled):
             self.find_next_unassigned()
-            
-        self.mark_unsaved_changes()
+
+        # A redundant re-assignment changes nothing, so it must not mark the
+        # project dirty either -- nor should it be undoable.
+        if not already_assigned:
+            self.mark_unsaved_changes()
 
     def update_unassigned_list(self):
         """Update just the unassigned segments list (without full display refresh)"""
@@ -3352,6 +3417,10 @@ CapsQual was engineered with the help of DeepSeek AI.
         self.mark_unsaved_changes()
         
     def find_next_unassigned(self):
+        # Guards against the ZeroDivisionError the modulo below would raise on
+        # an empty transcript (assign_speaker calls this unconditionally).
+        if not self.srt_blocks:
+            return
         start_index = self.current_block_index
         for i in range(1, len(self.srt_blocks) + 1):
             next_index = (start_index + i) % len(self.srt_blocks)

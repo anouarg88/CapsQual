@@ -80,6 +80,11 @@ def main():
     # Finish splash and show main window
     if splash:
         splash.finish(editor)
+        # Drop the reference: the splash is gone, and keeping it would let
+        # update_splash() -> QApplication.processEvents() pump the event loop
+        # from inside unrelated handlers (including the undo path), which
+        # nests the loop and can crash on autorepeating keys.
+        editor.splash = None
     editor.show()
     sys.exit(app.exec_())
 

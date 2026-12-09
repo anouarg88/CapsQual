@@ -774,6 +774,278 @@ def test_forward_never_passes_duration(editor):
     assert editor.audio_player.position == 100.0
 
 
+# ── undo integrity ───────────────────────────────────────────────
+
+def _blocks(n=6, speaker=None):
+    return [
+        {'index': i + 1, 'start_time': '', 'end_time': '',
+         'text': f'line {i}', 'raw_text': f'line {i}',
+         'speaker': speaker, 'is_turn_start': True}
+        for i in range(n)
+    ]
+
+
+def _wire_undo_widgets(editor):
+    """Give an init_ui-mocked editor the widgets the undo path touches."""
+    editor.unassigned_list = Mock()
+    editor.unassigned_blocks_label = Mock()
+    editor.current_info_label = Mock()
+    editor.lbl_current = Mock()
+    editor.text_display = Mock()
+
+
+class _FakeNameEdit:
+    """Records text without needing a real QLineEdit."""
+
+    def __init__(self, text):
+        self._text = text
+
+    def text(self):
+        return self._text
+
+    def setText(self, text):
+        self._text = text
+
+
+def _fake_speaker_widgets(editor):
+    """Replace create_speaker_widgets with a lightweight stand-in.
+
+    Building real speaker rows needs a live QVBoxLayout and would defeat the
+    point of the init_ui-mocked fixture; the undo logic only ever reads
+    ``name_edit.text()``, so a fake is sufficient and keeps these tests
+    headless.
+    """
+    def _build():
+        editor.speaker_widgets = [
+            {'name_edit': _FakeNameEdit(name), 'button': Mock()}
+            for name in editor.speakers
+        ]
+    editor.create_speaker_widgets = _build
+    _build()
+
+
+def test_undo_reverts_speaker_assignment(editor):
+    """Ctrl+Z must restore the speaker that was assigned over."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks()
+    editor.current_block_index = 0
+
+    editor.assign_speaker(0)
+    assert editor.srt_blocks[0]['speaker'] == 0
+
+    editor.undo()
+    assert editor.srt_blocks[0]['speaker'] is None
+
+
+def test_undo_survives_speaker_name_edit_focus(app):
+    """Undo must not be clobbered by a phantom rename.
+
+    Uses a REAL SRTEditor with real QLineEdits, because the bug lives in the
+    widget lifecycle: ``_restore_state`` used to rebuild the speaker widgets,
+    which destroyed the name QLineEdit. Losing focus makes it emit
+    ``editingFinished``, which calls ``rename_speaker``, which called
+    ``push_undo`` -- re-pushing the state the undo had just reverted and
+    clearing the redo stack. The undo appeared to do nothing.
+
+    A mocked ``create_speaker_widgets`` cannot reproduce this: it rebuilds
+    plain objects, so nothing is destroyed and no signal is emitted.
+    """
+    from editor import SRTEditor
+
+    win = SRTEditor()
+    try:
+        win.show()
+        app.processEvents()
+        win.srt_blocks = _blocks(8)
+        win.current_block_index = 0
+        win.update_display()
+        app.processEvents()
+
+        for _ in range(3):
+            win.assign_speaker(0)
+        depth_before = len(win.undo_stack)
+        assert depth_before == 3
+
+        # Type into the name field without committing.
+        name_edit = win.speaker_widgets[0]['name_edit']
+        name_edit.setFocus()
+        name_edit.setText("Alice")
+        app.processEvents()
+
+        win.undo()
+        app.processEvents()
+
+        assert len(win.undo_stack) == depth_before - 1, (
+            "undo step was re-pushed by an editingFinished -> rename_speaker")
+        assert len(win.redo_stack) == 1, "redo stack was wiped by the phantom rename"
+        assert win.speakers[0] == "A", "an uncommitted name leaked into the model"
+    finally:
+        win.has_unsaved_changes = False
+        win.close()
+
+
+def test_rename_speaker_without_change_does_not_push_undo(editor):
+    """editingFinished fires on focus loss too; an unchanged name is a no-op."""
+    _wire_undo_widgets(editor)
+    _fake_speaker_widgets(editor)
+    editor.srt_blocks = _blocks()
+    depth_before = len(editor.undo_stack)
+    # No edit made -- the text still matches the model.
+    editor.rename_speaker(0)
+    assert len(editor.undo_stack) == depth_before
+
+
+def test_rename_speaker_with_change_pushes_one_undo(editor):
+    """A real rename is still undoable."""
+    _wire_undo_widgets(editor)
+    _fake_speaker_widgets(editor)
+    editor.srt_blocks = _blocks()
+    depth_before = len(editor.undo_stack)
+
+    editor.speaker_widgets[0]['name_edit'].setText("Alice")
+    editor.rename_speaker(0)
+
+    assert editor.speakers[0] == "Alice"
+    assert len(editor.undo_stack) == depth_before + 1
+
+
+def test_undo_restores_speaker_colors_length(editor):
+    """speaker_colors is not in the snapshot but must track the speaker list."""
+    editor.srt_blocks = _blocks()
+    editor.increase_speaker_count()          # 4 -> 5 speakers
+    assert len(editor.speakers) == 5
+
+    editor.undo()
+    assert len(editor.speakers) == 4
+    assert len(editor.speaker_colors) == len(editor.speakers)
+
+
+def test_undo_many_times_is_stable(editor):
+    """Held Ctrl+Z: repeated undo must drain the stack and then be a no-op."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks(10)
+    editor.current_block_index = 0
+    for _ in range(5):
+        editor.assign_speaker(0)
+
+    for _ in range(50):
+        editor.undo()
+
+    assert editor.undo_stack == []
+    assert all(b['speaker'] is None for b in editor.srt_blocks)
+    assert len(editor.speaker_colors) == len(editor.speakers)
+
+
+def test_find_next_unassigned_with_empty_blocks_does_not_crash(editor):
+    """Guard for the ZeroDivisionError in the modulo loop."""
+    editor.srt_blocks = []
+    editor.current_block_index = 0
+    editor.find_next_unassigned()          # must not raise
+
+
+def test_assign_speaker_with_stale_block_index_does_not_crash(editor):
+    """A stale index (e.g. after undo shortened the list) must be ignored."""
+    editor.srt_blocks = _blocks(1)
+    editor.current_block_index = 99
+    editor.assign_speaker(0)               # must not raise IndexError
+
+
+def test_reassigning_same_speaker_does_not_push_undo(editor):
+    """Autorepeating a speaker key at the bottom must not flood the undo stack.
+
+    Holding a speaker key down makes it autorepeat; once the selection hits
+    the last block, every further press re-assigns it to the speaker it
+    already has. Each of those used to push an identical snapshot, so Ctrl+Z
+    restored a state indistinguishable from the current one and undo *looked*
+    broken.
+    """
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks(5)
+    editor.current_block_index = 0
+
+    for _ in range(5):
+        editor.assign_speaker(0)
+    depth = len(editor.undo_stack)
+    assert depth == 5
+
+    for _ in range(20):                    # keep holding the key
+        editor.assign_speaker(0)
+
+    assert len(editor.undo_stack) == depth, (
+        "redundant re-assignment pushed undo steps")
+
+
+def test_redundant_reassignment_does_not_mark_unsaved(editor):
+    """A no-op re-assignment must not dirty the project."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks(3)
+    editor.current_block_index = 0
+    editor.assign_speaker(0)
+
+    # assign_speaker() advances the selection, so point it back at the block
+    # that is now already speaker 0 -- otherwise this tests a fresh
+    # assignment to the next (still unassigned) block instead.
+    editor.current_block_index = 0
+    editor.has_unsaved_changes = False
+    editor.mark_unsaved_changes = Mock()
+    editor.assign_speaker(0)               # same speaker, same block
+
+    editor.mark_unsaved_changes.assert_not_called()
+
+
+def test_redundant_reassignment_still_moves_selection(editor):
+    """The selection must keep advancing even when the speaker is unchanged."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks(6)
+    editor.current_block_index = 0
+
+    visited = []
+    for _ in range(6):
+        editor.assign_speaker(0)
+        visited.append(editor.current_block_index)
+
+    # Every block got assigned, so it walks forward and parks on the last one.
+    assert visited == [1, 2, 3, 4, 5, 5]
+
+
+def test_undo_after_redundant_repeats_changes_state(editor):
+    """Ctrl+Z after holding the key must visibly revert something."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks(4)
+    editor.current_block_index = 0
+    for _ in range(4):
+        editor.assign_speaker(0)
+    for _ in range(10):
+        editor.assign_speaker(0)
+
+    before = [b['speaker'] for b in editor.srt_blocks]
+    editor.undo()
+    after = [b['speaker'] for b in editor.srt_blocks]
+
+    assert before != after, "undo restored an identical state"
+    assert after[-1] is None
+
+
+def test_switching_speaker_is_still_undoable(editor):
+    """Only *identical* re-assignments are skipped; real changes must record."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _blocks(2)
+    editor.current_block_index = 0
+
+    editor.assign_speaker(0)               # block 0 -> A
+    editor.current_block_index = 0
+    depth = len(editor.undo_stack)
+
+    editor.assign_speaker(1)               # block 0 -> B (real change)
+    assert editor.srt_blocks[0]['speaker'] == 1
+    assert len(editor.undo_stack) == depth + 1
+
+    editor.current_block_index = 0
+    depth = len(editor.undo_stack)
+    editor.assign_speaker(1)               # B -> B (no change)
+    assert len(editor.undo_stack) == depth
+
+
 def test_seek_without_audio_player_is_noop(editor):
     """Transport methods must not raise when no audio is loaded."""
     editor.seek_interval = 5.0
