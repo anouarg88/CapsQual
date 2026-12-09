@@ -1490,26 +1490,60 @@ class SRTEditor(QMainWindow):
                 # ── Subtitle file → replace current transcript ─
                 self._drop_subtitle_file(path)
 
-    def _drop_subtitle_file(self, path):
-        """Handle a subtitle file dropped onto the editor.
+    def _reset_transcript_state(self):
+        """Clear state that belongs to the transcript being replaced.
 
-        If the editor already has blocks, ask the user whether to replace
-        them.  On a blank editor the file is loaded immediately.
+        Used when a new subtitle file is imported over an existing transcript,
+        from either the menu or a drag-and-drop.
+
+        Deliberately leaves the **audio** and project identity alone: the new
+        transcript is usually another pass over the same recording, so keeping
+        the loaded audio is what makes re-importing a corrected subtitle file
+        useful. (This used to call ``_reset_project_state()``, which unloaded
+        the audio on drop.) Project name and memo are kept for the same
+        reason — "Import Subtitles" replaces the transcript, not the project.
+        """
+        self.current_block_index = 0
+        self.file_has_timestamps = False
+        self.undo_stack.clear()
+        self.redo_stack.clear()
+        self.update_undo_redo_actions()
+        self.clear_search_highlights()
+
+    def _drop_subtitle_file(self, path):
+        """Handle a subtitle file dropped onto the editor."""
+        self._import_subtitle_file(path, source_label=os.path.basename(path))
+
+    def _import_subtitle_file(self, path, source_label=None,
+                              unsaved_already_checked=False):
+        """Import a subtitle file over the current transcript.
+
+        Shared by drag-and-drop and File → Import → Subtitles so the two
+        behave identically: confirm the replacement, offer to save unsaved
+        work, then load while keeping the audio attached.
+
+        ``unsaved_already_checked`` is set by ``load_file()``, which must ask
+        about unsaved work *before* opening the file dialog. Without it the
+        user would be prompted a second time immediately after confirming the
+        replacement -- and the second prompt would be for a change that no
+        longer exists, because Discard leaves ``has_unsaved_changes`` set.
         """
         if self.srt_blocks:
+            label = source_label or os.path.basename(path)
             reply = QMessageBox.question(
                 self,
                 "Replace Transcript?",
-                f"Drop '{os.path.basename(path)}' — replace the current transcript?",
+                f"Import '{label}' — replace the current transcript?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
                 return
-            if not self.check_unsaved_changes():
+            if not unsaved_already_checked and not self.check_unsaved_changes():
                 return
 
-        self._reset_project_state()
+            self._reset_transcript_state()
+
         self.load_file_from_path(path)
         self.clear_unsaved_changes()
 
@@ -2266,15 +2300,19 @@ CapsQual was engineered with the help of DeepSeek AI.
         return f"{hours:02d}:{minutes:02d}:{seconds:02d},{milliseconds:03d}"
      
     def load_file(self):
+        """Pick a subtitle file and import it over the current transcript."""
+        # Checked up front so the user is not asked to save a file they are
+        # about to discard anyway -- _import_subtitle_file re-checks after the
+        # replace confirmation, which is what the drop path needs.
         if not self.check_unsaved_changes():
             return
-            
+
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Open File", self._base_dir_for_dialog(), 
+            self, "Open File", self._base_dir_for_dialog(),
             "All Supported Files (*.srt *.vtt *.txt *.json *.tsv);;SRT Files (*.srt);;VTT Files (*.vtt);;Text Files (*.txt);;JSON Files (*.json);;TSV Files (*.tsv)"
         )
         if file_path:
-            self.load_file_from_path(file_path)
+            self._import_subtitle_file(file_path, unsaved_already_checked=True)
 
     @staticmethod
     def _json_has_tokens(content):

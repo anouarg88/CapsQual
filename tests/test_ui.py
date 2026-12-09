@@ -673,6 +673,292 @@ def test_time_conversion(editor):
     assert time_to_ms("00:01:30,500") == 90500
     assert ms_to_time(90500) == "00:01:30,500"
 
+# ── subtitle import (menu + drag-and-drop parity) ────────────────
+
+def _write_srt(tmpdir, name="import.srt"):
+    path = os.path.join(tmpdir, name)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("1\n00:00:01,000 --> 00:00:02,000\nHello\n\n"
+                 "2\n00:00:03,000 --> 00:00:04,000\nWorld\n")
+    return path
+
+
+def _stub_questions(monkeypatch, reply_map=None):
+    """Replace the message boxes with recorders.
+
+    Both ``question`` and ``critical`` are stubbed: an unexpected error
+    raised inside ``load_file_from_path`` is reported through a modal
+    ``critical`` box, which would hang the suite instead of failing it.
+    Errors are collected in ``box_errors`` so a test can assert on them.
+
+    Returns the list of dialog titles that were asked, so tests can assert
+    which confirmations the user actually saw.
+    """
+    from PyQt5.QtWidgets import QMessageBox
+    asked = []
+    reply_map = reply_map or {}
+
+    def fake_question(parent, title, text, *args, **kwargs):
+        asked.append(title)
+        return reply_map.get(title, QMessageBox.Yes)
+
+    def fake_critical(parent, title, text, *args, **kwargs):
+        _stub_questions.errors.append((title, text))
+        return QMessageBox.Ok
+
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(fake_question))
+    monkeypatch.setattr(QMessageBox, "critical", staticmethod(fake_critical))
+    _stub_questions.errors = []
+    return asked
+
+
+def _import_window(app):
+    """A real SRTEditor for import tests.
+
+    The shared ``editor`` fixture patches ``init_ui``, so the many widgets
+    ``load_file_from_path`` touches (audio controls, display, checkboxes) do
+    not exist on it. These tests need the real thing.
+    """
+    from editor import SRTEditor as _Ed
+    win = _Ed()
+    win.show()
+    app.processEvents()
+    return win
+
+
+def _close_window(win):
+    win.has_unsaved_changes = False
+    win.close()
+
+
+AUDIO_PATH = "/fake/interview.mp3"
+
+
+def _prepare(win, monkeypatch, blocks=1, audio=True):
+    """Put a window into the 'project with a transcript open' state."""
+    _stub_questions(monkeypatch)
+    win.srt_blocks = _blocks(blocks)
+    win.current_block_index = 0
+    if audio:
+        win.audio_file_path = AUDIO_PATH
+        win.audio_info_label.setText("Audio loaded: interview.mp3")
+    win.update_display()
+
+
+def test_drop_subtitle_keeps_audio(app, monkeypatch, tmp_path):
+    """Dropping a subtitle must not unload the audio (the reported bug)."""
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win._drop_subtitle_file(_write_srt(str(tmp_path)))
+
+        assert not _stub_questions.errors, _stub_questions.errors
+        assert win.audio_file_path == AUDIO_PATH, "drop unloaded the audio"
+        assert len(win.srt_blocks) == 2
+        assert win.srt_blocks[0]['text'] == "Hello"
+    finally:
+        _close_window(win)
+
+
+def test_menu_import_keeps_audio(app, monkeypatch, tmp_path):
+    """The menu import path keeps the audio too."""
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win._import_subtitle_file(_write_srt(str(tmp_path)))
+
+        assert not _stub_questions.errors, _stub_questions.errors
+        assert win.audio_file_path == AUDIO_PATH
+        assert len(win.srt_blocks) == 2
+    finally:
+        _close_window(win)
+
+
+def test_menu_import_asks_before_replacing(app, monkeypatch, tmp_path):
+    """Menu import now confirms before discarding the open transcript."""
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        asked = _stub_questions(monkeypatch)
+        win._import_subtitle_file(_write_srt(str(tmp_path)))
+
+        assert "Replace Transcript?" in asked, (
+            "menu import did not ask before replacing the transcript")
+    finally:
+        _close_window(win)
+
+
+def test_declining_replace_leaves_everything_alone(app, monkeypatch, tmp_path):
+    """Answering No to the replace prompt must be a complete no-op."""
+    from PyQt5.QtWidgets import QMessageBox
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win.srt_blocks[0]['text'] = "ORIGINAL"
+        win.srt_blocks[0]['raw_text'] = "ORIGINAL"
+        _stub_questions(monkeypatch, {"Replace Transcript?": QMessageBox.No})
+
+        win._import_subtitle_file(_write_srt(str(tmp_path)))
+
+        assert len(win.srt_blocks) == 1
+        assert win.srt_blocks[0]['text'] == "ORIGINAL"
+        assert win.audio_file_path == AUDIO_PATH
+    finally:
+        _close_window(win)
+
+
+def test_import_preserves_project_identity(app, monkeypatch, tmp_path):
+    """Replacing the transcript must not wipe the project name or memo."""
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win.project_name = "My Project"
+        win.project_memo = "a memo"
+        win.playback_speed = 1.5
+        win._import_subtitle_file(_write_srt(str(tmp_path)))
+
+        assert win.project_name == "My Project"
+        assert win.project_memo == "a memo"
+        assert win.playback_speed == 1.5
+    finally:
+        _close_window(win)
+
+
+def test_import_into_blank_editor_does_not_prompt(app, monkeypatch, tmp_path):
+    """With nothing open there is nothing to replace, so no prompt."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = []
+        win.current_block_index = 0
+        asked = _stub_questions(monkeypatch)
+        win._import_subtitle_file(_write_srt(str(tmp_path)))
+
+        assert "Replace Transcript?" not in asked
+        assert len(win.srt_blocks) == 2
+    finally:
+        _close_window(win)
+
+
+def _stub_file_chooser(monkeypatch, path):
+    """Make QFileDialog.getOpenFileName return a fixed path."""
+    from PyQt5.QtWidgets import QFileDialog
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
+                        staticmethod(lambda *a, **k: (path, "")))
+
+
+def test_menu_import_asks_unsaved_then_replace(app, monkeypatch, tmp_path):
+    """Menu import asks about unsaved work, then about replacing.
+
+    Exactly once each. Asking 'Unsaved Changes' a second time (which happens
+    if the shared helper re-checks after the caller already did) is confusing
+    because Discard leaves has_unsaved_changes set.
+    """
+    win = _import_window(app)
+    try:
+        from PyQt5.QtWidgets import QMessageBox
+        _prepare(win, monkeypatch)
+        win.mark_unsaved_changes()
+        # Discard, not Save: choosing Save opens a Save-As dialog, which this
+        # test does not stub, and the resulting cancel would abort the import.
+        asked = _stub_questions(monkeypatch,
+                                {"Unsaved Changes": QMessageBox.Discard})
+        _stub_file_chooser(monkeypatch, _write_srt(str(tmp_path)))
+
+        win.import_subtitles()
+
+        assert asked == ["Unsaved Changes", "Replace Transcript?"], asked
+        assert not _stub_questions.errors, _stub_questions.errors
+        assert len(win.srt_blocks) == 2
+        assert win.audio_file_path == AUDIO_PATH
+    finally:
+        _close_window(win)
+
+
+def test_menu_import_without_unsaved_changes_only_asks_replace(
+        app, monkeypatch, tmp_path):
+    """No unsaved work means no unsaved-changes prompt at all."""
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win.clear_unsaved_changes()
+        asked = _stub_questions(monkeypatch)
+        _stub_file_chooser(monkeypatch, _write_srt(str(tmp_path)))
+
+        win.import_subtitles()
+
+        assert asked == ["Replace Transcript?"], asked
+    finally:
+        _close_window(win)
+
+
+def test_menu_import_cancelled_at_unsaved_prompt_does_nothing(
+        app, monkeypatch, tmp_path):
+    """Cancelling the save prompt must abort before the file dialog."""
+    from PyQt5.QtWidgets import QMessageBox
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win.srt_blocks[0]['text'] = "ORIGINAL"
+        win.srt_blocks[0]['raw_text'] = "ORIGINAL"
+        win.mark_unsaved_changes()
+        asked = _stub_questions(monkeypatch,
+                                {"Unsaved Changes": QMessageBox.Cancel})
+        _stub_file_chooser(monkeypatch, _write_srt(str(tmp_path)))
+
+        win.import_subtitles()
+
+        assert asked == ["Unsaved Changes"], asked
+        assert len(win.srt_blocks) == 1
+        assert win.srt_blocks[0]['text'] == "ORIGINAL"
+        assert win.audio_file_path == AUDIO_PATH
+    finally:
+        _close_window(win)
+
+
+def test_menu_import_declining_replace_keeps_transcript(
+        app, monkeypatch, tmp_path):
+    """Declining the replace prompt after saving must leave the transcript."""
+    from PyQt5.QtWidgets import QMessageBox
+    win = _import_window(app)
+    try:
+        _prepare(win, monkeypatch)
+        win.srt_blocks[0]['text'] = "ORIGINAL"
+        win.srt_blocks[0]['raw_text'] = "ORIGINAL"
+        win.mark_unsaved_changes()
+        asked = _stub_questions(
+            monkeypatch,
+            {"Unsaved Changes": QMessageBox.Discard,
+             "Replace Transcript?": QMessageBox.No})
+        _stub_file_chooser(monkeypatch, _write_srt(str(tmp_path)))
+
+        win.import_subtitles()
+
+        assert asked == ["Unsaved Changes", "Replace Transcript?"]
+        assert len(win.srt_blocks) == 1
+        assert win.srt_blocks[0]['text'] == "ORIGINAL"
+    finally:
+        _close_window(win)
+
+
+def test_both_import_paths_behave_the_same(app, monkeypatch, tmp_path):
+    """Drop and menu must produce identical results and prompts."""
+    results = []
+    for invoke in (lambda w, p: w._drop_subtitle_file(p),
+                   lambda w, p: w._import_subtitle_file(p)):
+        win = _import_window(app)
+        try:
+            _prepare(win, monkeypatch)
+            asked = _stub_questions(monkeypatch)
+            invoke(win, _write_srt(str(tmp_path)))
+            results.append((asked, len(win.srt_blocks),
+                            win.audio_file_path,
+                            [b['text'] for b in win.srt_blocks]))
+        finally:
+            _close_window(win)
+
+    assert results[0] == results[1], f"paths differ: {results}"
+
+
 # ── configurable seek interval ───────────────────────────────────
 
 class _FakePlayer:
