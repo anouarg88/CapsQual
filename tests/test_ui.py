@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout
 from PyQt5.QtGui import QColor
 from PyQt5.QtCore import QEvent, Qt
 from editor import SRTEditor
+from parsers import parse_json
 from generators import (
     format_timestamp, time_to_seconds, time_to_ms, _ms_to_time as ms_to_time
 )
@@ -1044,6 +1045,153 @@ def test_switching_speaker_is_still_undoable(editor):
     depth = len(editor.undo_stack)
     editor.assign_speaker(1)               # B -> B (no change)
     assert len(editor.undo_stack) == depth
+
+
+# ── JSON import options ──────────────────────────────────────────
+
+WHISPER_LIKE = {
+    "tokens": ["Hel", "lo ", "world", " again", " friend"],
+    # A large gap before "friend" is what auto-segmentation keys off.
+    "timestamps": [0.0, 0.5, 1.0, 6.0, 6.5],
+}
+
+
+def test_json_has_tokens_detection(editor):
+    """Only Whisper-style token payloads offer segmentation options."""
+    assert SRTEditor._json_has_tokens(WHISPER_LIKE) is True
+    assert SRTEditor._json_has_tokens({"text": "hi"}) is False
+    assert SRTEditor._json_has_tokens([{"text": "hi"}]) is False
+    # Half a payload is not enough.
+    assert SRTEditor._json_has_tokens({"tokens": ["a"]}) is False
+
+
+def test_json_import_prompts_and_honours_one_block(editor):
+    """Choosing 'one continuous block' collapses the whole payload."""
+    blocks = parse_json(WHISPER_LIKE, import_option="one_block")
+    assert len(blocks) == 1
+    assert blocks[0]['text'] == "Hello world again friend"
+
+
+def test_json_import_tokens_option(editor):
+    """'tokens' yields one block per token, with per-token timestamps."""
+    blocks = parse_json(WHISPER_LIKE, import_option="tokens")
+    assert len(blocks) == len(WHISPER_LIKE["tokens"])
+    assert blocks[0]['text'] == "Hel"
+    assert blocks[0]['start_time'] == "00:00:00,000"
+
+
+def test_json_import_auto_segment_option(editor):
+    """'auto_segment' splits on pauses rather than per token."""
+    blocks = parse_json(WHISPER_LIKE, import_option="auto_segment")
+    assert 1 < len(blocks) < len(WHISPER_LIKE["tokens"])
+    joined = "".join(b['text'] for b in blocks)
+    assert joined.replace(" ", "") == "Hello world again friend".replace(" ", "")
+
+
+def test_json_default_without_option_is_one_block(editor):
+    """Documents the regression: omitting import_option collapses the file.
+
+    The editor used to call parse_json(content) with no option after parsing
+    was extracted to parsers.py, which silently defaulted every JSON file to
+    a single block instead of showing the import-options dialog.
+    """
+    blocks = parse_json(WHISPER_LIKE)
+    assert len(blocks) == 1, "default changed; update the editor call site"
+
+
+def test_non_token_json_skips_the_dialog(editor):
+    """A plain payload must not pop a dialog with nothing to choose."""
+    plain = {"text": "just one line"}
+    # No dialog can be answered here; if the code tried to show one this
+    # would hang rather than fail, so assert on the detection helper instead.
+    assert SRTEditor._json_has_tokens(plain) is False
+    blocks = parse_json(plain)
+    assert len(blocks) == 1
+    assert blocks[0]['text'] == "just one line"
+
+
+def _answer_json_dialog(app, accept_option=None):
+    """Timer callback that answers the modal JsonImportDialog.
+
+    Returns a one-element list that records whether the dialog was seen, so a
+    missing dialog is reported as a failure instead of hanging the test.
+    """
+    from PyQt5.QtCore import QTimer
+    from dialogs import JsonImportDialog
+
+    seen = []
+
+    def _handler():
+        from PyQt5.QtWidgets import QApplication
+        inst = QApplication.instance()
+        for widget in inst.topLevelWidgets():
+            if isinstance(widget, JsonImportDialog):
+                seen.append(True)
+                if accept_option is None:
+                    widget.reject()
+                else:
+                    {
+                        "one_block": widget.one_block_radio,
+                        "tokens": widget.tokens_radio,
+                        "auto_segment": widget.auto_radio,
+                    }[accept_option].setChecked(True)
+                    widget.accept()
+                return
+
+    QTimer.singleShot(20, _handler)
+    return seen
+
+
+def test_json_import_shows_options_dialog(app):
+    """Loading a token JSON file must ask how to segment it.
+
+    This is the regression guard for the dropped dialog: parsing was moved to
+    parsers.py and the call site became a bare ``parse_json(content)``, which
+    defaulted every file to one block and never prompted.
+    """
+    from editor import SRTEditor as _Ed
+
+    win = _Ed()
+    try:
+        win.show()
+        app.processEvents()
+        seen = _answer_json_dialog(app, accept_option="tokens")
+
+        blocks = win._load_json_with_options(WHISPER_LIKE)
+        app.processEvents()
+
+        assert seen, "the JSON import-options dialog was never shown"
+        assert blocks is not None
+        assert len(blocks) == len(WHISPER_LIKE["tokens"]), (
+            "chosen 'tokens' option was not honoured")
+    finally:
+        win.has_unsaved_changes = False
+        win.close()
+
+
+def test_json_import_cancel_leaves_transcript_untouched(app):
+    """Cancelling the dialog must not disturb the open transcript."""
+    from editor import SRTEditor as _Ed
+
+    win = _Ed()
+    try:
+        win.show()
+        app.processEvents()
+        win.srt_blocks = _blocks(1)
+        win.srt_blocks[0]['text'] = "ORIGINAL"
+        win.srt_blocks[0]['raw_text'] = "ORIGINAL"
+        win.current_block_index = 0
+
+        _answer_json_dialog(app, accept_option=None)   # cancel
+        result = win._load_json_with_options(WHISPER_LIKE)
+        app.processEvents()
+
+        assert result is None, "cancel should signal 'no blocks'"
+        assert len(win.srt_blocks) == 1
+        assert win.srt_blocks[0]['text'] == "ORIGINAL"
+    finally:
+        win.has_unsaved_changes = False
+        win.close()
 
 
 def test_seek_without_audio_player_is_noop(editor):

@@ -2276,6 +2276,38 @@ CapsQual was engineered with the help of DeepSeek AI.
         if file_path:
             self.load_file_from_path(file_path)
 
+    @staticmethod
+    def _json_has_tokens(content):
+        """True if a decoded JSON payload carries Whisper-style token data.
+
+        Only these payloads can be split into per-token or auto-segmented
+        blocks; everything else is a plain transcript and the import-options
+        dialog would have nothing to ask about.
+        """
+        return (isinstance(content, dict)
+                and 'tokens' in content
+                and 'timestamps' in content)
+
+    def _load_json_with_options(self, content):
+        """Parse JSON content, asking how to segment it when that is possible.
+
+        Returns the block list, or ``None`` if the user cancelled the dialog.
+
+        The import-options dialog used to be invoked from the old in-editor
+        parser. When parsing moved to ``parsers.py`` the call site became a
+        bare ``parse_json(content)``, which silently defaulted every file to
+        ``"one_block"`` — so token-based transcripts always arrived collapsed
+        into a single block. Restored here.
+        """
+        if not self._json_has_tokens(content):
+            # Nothing to choose: no tokens/timestamps means no segmentation.
+            return parse_json(content)
+
+        dialog = JsonImportDialog(has_tokens=True, parent=self)
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        return parse_json(content, import_option=dialog.get_import_option())
+
     def load_file_from_path(self, file_path):
         """Load a subtitle file from given path."""
         print(f"load_file_from_path called with: {file_path}")  # DEBUG
@@ -2300,7 +2332,13 @@ CapsQual was engineered with the help of DeepSeek AI.
             elif file_extension == '.json':
                 with open(file_path, 'r', encoding='utf-8') as f:
                     content = json.load(f)
-                self.transcript.blocks = parse_json(content)
+                blocks = self._load_json_with_options(content)
+                if blocks is None:
+                    # User cancelled the import-options dialog. Return before
+                    # any state has been touched, so the transcript that was
+                    # already open stays exactly as it was.
+                    return
+                self.transcript.blocks = blocks
                 self.update_menu_state()
                 self.file_has_timestamps = any(block.get('start_time')
                                                for block in self.transcript.blocks)
