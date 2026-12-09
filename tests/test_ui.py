@@ -1333,6 +1333,171 @@ def test_switching_speaker_is_still_undoable(editor):
     assert len(editor.undo_stack) == depth
 
 
+# ── insert pauses for gaps: speaker-turn skipping ────────────────
+
+def _pause_blocks(speakers):
+    """Blocks with 5 s gaps, one per speaker entry."""
+    out = []
+    for i, spk in enumerate(speakers):
+        out.append({
+            'index': i + 1,
+            'start_time': f"00:00:{i * 10:02d},000",
+            'end_time': f"00:00:{i * 10 + 5:02d},000",
+            'text': f'S{i}', 'raw_text': f'S{i}',
+            'speaker': spk, 'is_turn_start': True,
+        })
+    return out
+
+
+def _run_insert_pauses(editor, monkeypatch, mode="attach", threshold=4.0,
+                       skip_turns=True, min_gap=0.05):
+    """Drive insert_pauses_for_gaps with a canned settings payload."""
+    import editor as editor_module
+    from PyQt5.QtWidgets import QDialog, QMessageBox
+
+    settings = {
+        'convention': 'gat2', 'use_measured': False, 'measured_threshold': 2,
+        'min_gap': min_gap, 'mode': mode, 'threshold': threshold,
+        'skip_speaker_turns': skip_turns,
+    }
+
+    class _FakeDialog:
+        def __init__(self, *a, **k):
+            pass
+
+        def exec_(self):
+            return QDialog.Accepted
+
+        def get_settings(self):
+            return settings
+
+    monkeypatch.setattr(editor_module, "InsertPausesDialog", _FakeDialog)
+    # The completion message is modal; stub it so the test cannot hang.
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda *a, **k: QMessageBox.Ok))
+    editor.insert_pauses_for_gaps()
+
+
+def test_pause_skip_turns_default_is_on(app):
+    """The checkbox exists, is labelled as requested, and defaults to on."""
+    from dialogs import InsertPausesDialog
+
+    dialog = InsertPausesDialog()
+    try:
+        assert dialog.skip_turn_check.text() == \
+            "Do not insert pauses at speaker turns"
+        assert dialog.skip_turn_check.isChecked() is True
+        assert dialog.get_settings()['skip_speaker_turns'] is True
+
+        dialog.skip_turn_check.setChecked(False)
+        assert dialog.get_settings()['skip_speaker_turns'] is False
+    finally:
+        dialog.close()
+
+
+def test_attach_mode_skips_pauses_at_speaker_turns(editor, monkeypatch):
+    """A change of speaker suppresses the prepended pause, but only there."""
+    _wire_undo_widgets(editor)
+    # A -> B is a turn; B -> B is not; B -> None is unassigned, not a turn.
+    editor.srt_blocks = _pause_blocks([0, 1, 1, None])
+    editor.current_block_index = 0
+
+    _run_insert_pauses(editor, monkeypatch, mode="attach", skip_turns=True)
+
+    texts = [b['text'] for b in editor.srt_blocks]
+    assert texts[1] == 'S1', "pause was prepended at a speaker turn"
+    assert texts[2].startswith('('), "pause missing for same-speaker gap"
+    assert texts[3].startswith('('), "pause missing for unassigned neighbour"
+
+
+def test_attach_mode_without_skipping_inserts_at_turns(editor, monkeypatch):
+    """Unchecking the box restores the old behaviour."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _pause_blocks([0, 1, 1, None])
+    editor.current_block_index = 0
+
+    _run_insert_pauses(editor, monkeypatch, mode="attach", skip_turns=False)
+
+    texts = [b['text'] for b in editor.srt_blocks]
+    assert texts[1].startswith('(')
+    assert texts[2].startswith('(')
+    assert texts[3].startswith('(')
+
+
+def test_separate_mode_ignores_skip_turns(editor, monkeypatch):
+    """Pauses on their own line are always inserted, even at speaker turns."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _pause_blocks([0, 1, 1, None])
+    editor.current_block_index = 0
+
+    _run_insert_pauses(editor, monkeypatch, mode="separate", skip_turns=True)
+
+    pause_blocks = [b for b in editor.srt_blocks if b.get('is_pause')]
+    assert len(pause_blocks) == 3, (
+        f"expected 3 separate pause lines, got {len(pause_blocks)}")
+    # The turn gap must still have produced one.
+    texts = [b['text'] for b in editor.srt_blocks]
+    assert texts[1].startswith('('), "separate pause at a turn was skipped"
+
+
+def test_threshold_mode_leaves_separate_branch_unaffected(editor, monkeypatch):
+    """Gaps above the threshold get their own line regardless of the box."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _pause_blocks([0, 1, 1, None])
+    editor.current_block_index = 0
+
+    # Every 5 s gap exceeds a 4 s threshold -> all separate.
+    _run_insert_pauses(editor, monkeypatch, mode="threshold",
+                       threshold=4.0, skip_turns=True)
+
+    pause_blocks = [b for b in editor.srt_blocks if b.get('is_pause')]
+    assert len(pause_blocks) == 3
+
+
+def test_threshold_mode_attaches_are_skipped(editor, monkeypatch):
+    """Gaps below the threshold fall through to the attach branch and skip."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _pause_blocks([0, 1, 1, None])
+    editor.current_block_index = 0
+
+    # Threshold above every gap -> all attach -> the A->B turn is skipped.
+    _run_insert_pauses(editor, monkeypatch, mode="threshold",
+                       threshold=999.0, skip_turns=True)
+
+    texts = [b['text'] for b in editor.srt_blocks]
+    assert texts[1] == 'S1', "attach-phase pause at a turn was not skipped"
+    assert texts[2].startswith('(')
+    assert texts[3].startswith('(')
+
+
+def test_threshold_mode_attaches_not_skipped_when_disabled(editor, monkeypatch):
+    """With the box unchecked, attach-phase pauses appear at turns too."""
+    _wire_undo_widgets(editor)
+    editor.srt_blocks = _pause_blocks([0, 1, 1, None])
+    editor.current_block_index = 0
+
+    _run_insert_pauses(editor, monkeypatch, mode="threshold",
+                       threshold=999.0, skip_turns=False)
+
+    texts = [b['text'] for b in editor.srt_blocks]
+    assert texts[1].startswith('(')
+    assert texts[2].startswith('(')
+    assert texts[3].startswith('(')
+
+
+def test_is_speaker_turn_helper(editor):
+    """Only two different, *assigned* speakers count as a turn."""
+    turn = SRTEditor._is_speaker_turn
+
+    assert turn({'speaker': 0}, {'speaker': 1}) is True
+    assert turn({'speaker': 0}, {'speaker': 0}) is False
+    assert turn({'speaker': None}, {'speaker': 1}) is False
+    assert turn({'speaker': 0}, {'speaker': None}) is False
+    assert turn({'speaker': None}, {'speaker': None}) is False
+    # Missing keys must not raise.
+    assert turn({}, {'speaker': 1}) is False
+
+
 # ── JSON import options ──────────────────────────────────────────
 
 WHISPER_LIKE = {

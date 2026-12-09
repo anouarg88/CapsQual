@@ -988,6 +988,7 @@ class SRTEditor(QMainWindow):
         min_gap = settings['min_gap']
         mode = settings['mode']
         threshold = settings['threshold']  # used only if mode == "threshold"
+        skip_speaker_turns = settings.get('skip_speaker_turns', True)
 
         self.push_undo()
 
@@ -1039,7 +1040,15 @@ class SRTEditor(QMainWindow):
                 blocks.insert(i+1, new_block)
                 inserted_count += 1
             else:
-                # Prepend symbol to the next block's text (no timestamp change)
+                # Prepend symbol to the next block's text (no timestamp change).
+                #
+                # A speaker turn already marks this boundary, so prepending a
+                # pause there is usually redundant noise. This check applies
+                # *only* here -- pauses that get their own line (the branch
+                # above) are always inserted, whatever the user chose.
+                if skip_speaker_turns and self._is_speaker_turn(current, nxt):
+                    continue
+
                 if self.cjk_mode:
                     prefix = symbol
                 else:
@@ -1061,6 +1070,19 @@ class SRTEditor(QMainWindow):
             QMessageBox.information(self, "No Pauses",
                 "No gaps meeting the criteria were found.")
         
+    @staticmethod
+    def _is_speaker_turn(current, nxt):
+        """True if a double-barrelled speaker turn sits between two blocks.
+
+        A turn exists when both sides are assigned to *different* speakers.
+        Unassigned blocks (None) are not a turn: an unassigned neighbour
+        carries no speaker information, so suppressing the pause there would
+        silently drop pauses in a not-yet-coded transcript.
+        """
+        a = current.get('speaker')
+        b = nxt.get('speaker')
+        return a is not None and b is not None and a != b
+
     def gap_to_pause_symbol(self, gap_seconds, convention, use_measured, measured_threshold):
         """Return the appropriate pause symbol for the given gap and convention."""
         if convention == "gat2":

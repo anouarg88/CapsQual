@@ -464,6 +464,19 @@ class InsertPausesDialog(QDialog):
         mode_group.setLayout(mode_layout)
         form_layout.addRow(mode_group)
 
+        # Speaker-turn handling. Deliberately independent of the mode group:
+        # it never suppresses a pause that gets its own line, only ones
+        # prepended to the following segment.
+        self.skip_turn_check = QCheckBox(
+            "Do not insert pauses at beginnings of speaker turns")
+        self.skip_turn_check.setChecked(True)
+        self.skip_turn_check.setToolTip(
+            "Applies only to pauses placed at the beginning of a segment: a "
+            "change of speaker already marks that boundary.\n"
+            "Pauses on separate lines are always inserted."
+        )
+        form_layout.addRow(self.skip_turn_check)
+
         layout.addLayout(form_layout)
 
         # Info label
@@ -495,7 +508,8 @@ class InsertPausesDialog(QDialog):
             'measured_threshold': self.measured_spin.value(),
             'min_gap': self.min_gap_spin.value(),
             'mode': mode,
-            'threshold': threshold
+            'threshold': threshold,
+            'skip_speaker_turns': self.skip_turn_check.isChecked(),
         }
 
 class SymbolCategory:
