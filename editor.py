@@ -947,6 +947,10 @@ class SRTEditor(QMainWindow):
         self.srt_blocks = state['blocks']
         self.current_block_index = state['current_index']
         self.speakers = state['speakers']
+        # The restored selection must be on screen; the window may have been
+        # scrolled away from it (e.g. with the mouse wheel, which moves the
+        # view without touching the selection).
+        self._sync_window_anchor()
 
         # Keep speaker_colors in step with the restored speaker list; it is
         # not part of the undo snapshot, so a shrunken list would leave it
@@ -1541,6 +1545,8 @@ class SRTEditor(QMainWindow):
         reason — "Import Subtitles" replaces the transcript, not the project.
         """
         self.current_block_index = 0
+        # A freshly imported transcript starts at the top, centred.
+        self._sync_window_anchor()
         self.file_has_timestamps = False
         self.undo_stack.clear()
         self.redo_stack.clear()
@@ -2030,6 +2036,11 @@ class SRTEditor(QMainWindow):
                 if start_ms - buffer_ms <= current_time_ms <= end_ms + buffer_ms:
                     if i != self.current_block_index:
                         self.current_block_index = i
+                        # Playback moves the selection like a programmatic
+                        # "next": the window must follow, otherwise the
+                        # current segment scrolls out of view and highlight
+                        # updates are lost.
+                        self._sync_window_anchor()
                         self.update_display()
                     break
 
@@ -2084,6 +2095,7 @@ class SRTEditor(QMainWindow):
         if self.check_unsaved_changes():
             self.srt_blocks = []
             self.current_block_index = 0
+            self._sync_window_anchor()
             self.current_file_path = None
             self.project_name = ""
             self.project_memo = ""
@@ -2159,6 +2171,8 @@ class SRTEditor(QMainWindow):
         """Highlight a specific search match and navigate to it"""
         # Navigate to the block
         self.current_block_index = block_idx
+        # A search hit is an explicit jump, so bring it into view.
+        self._sync_window_anchor()
         self.update_display()
         
         # Highlight the text within the block
@@ -2471,6 +2485,9 @@ CapsQual was engineered with the help of DeepSeek AI.
                 self.file_has_timestamps = True
 
             self.current_block_index = 0
+            # A newly loaded subtitle file starts at the top, centred, so the
+            # first segment is visible regardless of where the view was left.
+            self._sync_window_anchor()
             self.current_file_path = file_path
 
             # Only enable auto-sync checkbox and play from segment button if we have timestamps AND audio is loaded
@@ -2584,6 +2601,10 @@ CapsQual was engineered with the help of DeepSeek AI.
             self.speed_knob.update()
 
             self.add_to_recent(file_path)
+            # Reopening a project should show the segment the user was last
+            # working on, centred -- the same as keyboard navigation, which
+            # stays the default way of moving through a transcript.
+            self._sync_window_anchor()
             self.update_display()
             self.update_menu_state()
             self.clear_unsaved_changes()
@@ -3562,6 +3583,9 @@ CapsQual was engineered with the help of DeepSeek AI.
         else:
             self.current_block_index = 0
 
+        # Deleting shortens the transcript; keep the window anchored on the
+        # surviving selection.
+        self._sync_window_anchor()
         self.update_display()
         self.mark_unsaved_changes()
 
@@ -4916,6 +4940,8 @@ CapsQual was engineered with the help of DeepSeek AI.
 
         # Move to the new block
         self.current_block_index = current_idx + 1
+        # Splitting is a keyboard edit; keep the new segment in view.
+        self._sync_window_anchor()
 
         self.update_display()
         self.mark_unsaved_changes()

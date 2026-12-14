@@ -1785,6 +1785,208 @@ def test_wheel_pages_window_without_moving_selection(app):
         _close_window(win)
 
 
+def _write_project(tmp_path, saved_index, name="proj.capsqual", count=40):
+    """Write a minimal .capsqual project resuming at ``saved_index``."""
+    blocks = [{'index': i + 1, 'start_time': f"00:00:{i:02d},000",
+               'end_time': f"00:00:{i:02d},500",
+               'text': f'SEG{i}', 'raw_text': f'SEG{i}',
+               'speaker': None, 'is_turn_start': True} for i in range(count)]
+    path = os.path.join(str(tmp_path), name)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({
+            'srt_blocks': blocks,
+            'current_block_index': saved_index,
+            'speakers': ['A', 'B', 'C', 'D'],
+            'source_file': '',
+            'file_has_timestamps': True,
+            'audio_file_path': None,
+            'project_name': 'Reopen',
+            'project_memo': '',
+            'text_display_font': {'family': 'Arial', 'size': 12},
+            'playback_speed': 1.0,
+            'cjk_mode': False,
+            'timestamp_style': 'curly',
+            'custom_timestamp_pattern': '{HH:mm:ss}',
+        }, fh)
+    return path
+
+
+def test_reopening_project_centres_the_saved_segment(app, monkeypatch, tmp_path):
+    """A reopened project must show the last-worked-on segment, centred.
+
+    Keyboard navigation is the default way of moving through a transcript,
+    so reopening restores that same view: the saved segment in the middle of
+    the window.
+    """
+    from PyQt5.QtWidgets import QMessageBox
+
+    _stub_questions(monkeypatch)
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda *a, **k: QMessageBox.Ok))
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        path = _write_project(tmp_path, 25)
+        win.load_project_from_path(path)
+        app.processEvents()
+
+        assert win.current_block_index == 25
+        assert win._window_anchor_index == 25, (
+            "window was not re-centred on the restored segment")
+
+        start, end = win._window_visible_range()
+        assert start <= 25 < end, "restored segment is off-screen"
+        # Centred: as many segments below as above within the window.
+        assert (start + end - 1) // 2 == 25
+    finally:
+        _close_window(win)
+
+
+def test_reopening_project_centres_at_the_edges(app, monkeypatch, tmp_path):
+    """First and last saved segments stay visible and are not over-scrolled."""
+    from PyQt5.QtWidgets import QMessageBox
+
+    _stub_questions(monkeypatch)
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda *a, **k: QMessageBox.Ok))
+
+    win = _import_window(app)
+    try:
+        win.resize(900, 700)
+        for saved in (0, 39):
+            path = _write_project(tmp_path, saved,
+                                  name=f"p{saved}.capsqual")
+            win.load_project_from_path(path)
+            app.processEvents()
+
+            assert win.current_block_index == saved
+            assert win._window_anchor_index == saved
+            start, end = win._window_visible_range()
+            assert start <= saved < end
+    finally:
+        _close_window(win)
+
+
+def test_reopening_project_scrolls_segment_to_centre(app, monkeypatch,
+                                                     tmp_path):
+    """The restored segment is vertically centred in the viewport, not just present.
+
+    Uses its own window rather than the shared one: the centring offset is
+    computed from the viewport height at load time, and the shared window's
+    size is not reliably re-applied between tests, which made the pixel
+    comparison measure the wrong viewport.
+    """
+    from PyQt5.QtWidgets import QMessageBox
+    from editor import SRTEditor as _Ed
+
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda *a, **k: QMessageBox.Ok))
+    monkeypatch.setattr(QMessageBox, "critical",
+                        staticmethod(lambda *a, **k: QMessageBox.Ok))
+
+    win = _Ed()
+    try:
+        win.resize(900, 700)
+        win.show()
+        app.processEvents()
+
+        win.load_project_from_path(_write_project(tmp_path, 25))
+        app.processEvents()
+
+        doc = win.text_display.document()
+        para = win._display_block_paragraph(
+            25, win._display_window_start_index())
+        block = doc.findBlockByNumber(para)
+        rect = doc.documentLayout().blockBoundingRect(block)
+        viewport_height = win.text_display.viewport().height()
+        scroll = win.text_display.verticalScrollBar().value()
+        centre_y = rect.center().y() - scroll
+
+        assert abs(centre_y - viewport_height / 2) < 40, (
+            f"segment not centred: {centre_y:.0f} vs {viewport_height / 2:.0f}")
+    finally:
+        win.has_unsaved_changes = False
+        win.close()
+
+
+def test_undo_restores_window_anchor(app):
+    """Undo after scrolling the view must bring the restored segment back."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 10
+        win._sync_window_anchor()
+        win.update_display()
+
+        win.assign_speaker(0)
+        # Scroll the window away with the wheel-equivalent anchor move.
+        win._window_anchor_index = 25
+        win.update_display()
+
+        win.undo()
+
+        assert win._window_anchor_index == win.current_block_index, (
+            "undo left the restored segment outside the window")
+        start, end = win._window_visible_range()
+        assert start <= win.current_block_index < end
+    finally:
+        _close_window(win)
+
+
+def test_audio_sync_moves_the_window_with_the_selection(app):
+    """Auto-sync follows playback, so the window must follow too."""
+    win = _import_window(app)
+    try:
+        win.srt_blocks = [
+            {'index': i + 1,
+             'start_time': f"00:00:{i * 2:02d},000",
+             'end_time': f"00:00:{i * 2 + 1:02d},000",
+             'text': f'SEG{i}', 'raw_text': f'SEG{i}',
+             'speaker': None, 'is_turn_start': True}
+            for i in range(30)
+        ]
+        win.file_has_timestamps = True
+        win.current_block_index = 0
+        win._sync_window_anchor()
+        win.update_display()
+
+        # Jump playback to segment 20 (starts at 40 s).
+        win.auto_sync_with_audio(40.5)
+
+        assert win.current_block_index == 20
+        assert win._window_anchor_index == 20, (
+            "auto-sync moved the selection without following it with the view")
+    finally:
+        _close_window(win)
+
+
+def test_new_subtitle_import_starts_centred_at_top(app, monkeypatch,
+                                                   tmp_path):
+    """Importing a subtitle file re-anchors the view at the first segment."""
+    from PyQt5.QtWidgets import QMessageBox
+
+    _stub_questions(monkeypatch)
+    monkeypatch.setattr(QMessageBox, "critical",
+                        staticmethod(lambda *a, **k: QMessageBox.Ok))
+
+    win = _import_window(app)
+    try:
+        win.srt_blocks = _seg_blocks(30)
+        win.current_block_index = 20
+        win._sync_window_anchor()
+        win.update_display()
+
+        win._import_subtitle_file(_write_srt(str(tmp_path)))
+        app.processEvents()
+
+        assert win.current_block_index == 0
+        assert win._window_anchor_index == 0, (
+            "view stayed anchored on the old position after import")
+    finally:
+        _close_window(win)
+
+
 def test_ctrl_wheel_zooms_and_does_not_page(app):
     """Ctrl+wheel must reach QTextEdit's native font zoom.
 
