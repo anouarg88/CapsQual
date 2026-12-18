@@ -1719,3 +1719,92 @@ def test_retag_formatting_spans_concatenated_turns():
         if '#@U' in content and '#@/U' not in content:
             assert content.endswith('#@/U'), \
                 f"Line {i} has unclosed #@U in concatenated:\n{line}\nFull:\n{result}"
+
+
+# ----------------------------------------------------------------------
+# HTML export: header must follow the viewer theme
+# ----------------------------------------------------------------------
+
+def _html(settings=None, name="My Project", memo="A memo"):
+    from export import build_html_content
+    base = {'convention': 'gat2', 'include_title': True,
+            'include_memo': True, 'include_audio': False}
+    base.update(settings or {})
+    return build_html_content("Alice: hello world", base,
+                              {'name': name, 'memo': memo}, None)
+
+
+def test_html_header_has_no_hardcoded_colour():
+    """h1 / .headerstyle must not pin a text colour.
+
+    A hardcoded #333 made the export-preview header nearly invisible on the
+    dark preview background. Leaving the colour unset lets Qt's rich-text
+    engine inherit the palette, exactly like the transcript body.
+    """
+    html = _html()
+    assert '#333' not in html, "hardcoded header colour came back"
+
+    style = html.split('<style>', 1)[1].split('</style>', 1)[0]
+    for selector in ('h1', '.headerstyle'):
+        block = style.split(selector, 1)[1].split('}', 1)[0]
+        assert 'color' not in block, (
+            f"{selector} declares a colour again: {block.strip()}")
+
+
+def test_html_body_has_no_colour_either():
+    """The transcript body already inherited the palette; guard that too."""
+    style = _html().split('<style>', 1)[1].split('</style>', 1)[0]
+    body_block = style.split('body {', 1)[1].split('}', 1)[0]
+    assert 'color' not in body_block
+
+
+def test_html_header_renders_with_palette_colour_in_both_themes():
+    """Rendered header inherits the palette in light and dark themes.
+
+    Checked via QBrush style: NoBrush means "inherited", anything else means
+    an explicit colour was set and would not follow the theme.
+    """
+    import sys
+    from PyQt5.QtWidgets import (QApplication, QTextEdit, QWidget,
+                                 QVBoxLayout)
+    from PyQt5.QtGui import QPalette, QColor
+    from PyQt5.QtCore import Qt
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    html = _html()
+
+    for bg, fg in ((QColor(255, 255, 255), QColor(0, 0, 0)),
+                   (QColor(45, 45, 45), QColor(230, 230, 230))):
+        host = QWidget()
+        lay = QVBoxLayout(host)
+        te = QTextEdit()
+        te.setReadOnly(True)
+        palette = te.palette()
+        palette.setColor(QPalette.Base, bg)
+        palette.setColor(QPalette.Text, fg)
+        te.setPalette(palette)
+        lay.addWidget(te)
+        te.setHtml(html)
+        host.resize(400, 300)
+        host.show()
+        app.processEvents()
+
+        doc = te.document()
+        block = doc.begin()
+        checked = 0
+        while block.isValid():
+            if block.text().strip():
+                it = block.begin()
+                while not it.atEnd():
+                    frag = it.fragment()
+                    if frag.isValid() and frag.text().strip():
+                        fg_brush = frag.charFormat().foreground()
+                        assert fg_brush.style() == Qt.NoBrush, (
+                            f"explicit colour on {frag.text()[:20]!r}: "
+                            f"{fg_brush.color().name()}")
+                        checked += 1
+                        break
+                    it += 1
+            block = block.next()
+        host.close()
+        assert checked >= 2, "did not inspect text blocks"

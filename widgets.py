@@ -27,6 +27,13 @@ class WaveformViewer(QWidget):
     segment_end_changed = pyqtSignal(float)
     seek_requested = pyqtSignal(float)
     loading_complete = pyqtSignal()  # emitted when audio + peaks are fully ready
+    # Emitted when the audio could NOT be read (missing file, unsupported
+    # codec, ...) or the peaks could not be computed, with the reason as the
+    # argument. Mutually exclusive with loading_complete: exactly one of the
+    # two fires per load attempt. They used to be one signal, which meant a
+    # caller could not tell a successful waveform build from a failed one and
+    # a "Success" message could appear for a waveform that never loaded.
+    loading_failed = pyqtSignal(str)  # reason for the failure
     drag_started = pyqtSignal()      # emitted when a segment handle drag begins
 
     # ── colour definitions ────────────────────────────────────────
@@ -171,12 +178,23 @@ class WaveformViewer(QWidget):
         self.update()
 
     def _on_audio_loaded(self, result):
-        """Receive audio data from the background loader thread."""
-        if result is None:
+        """Receive audio data from the background loader thread.
+
+        ``result`` is ``(data, sample_rate)`` on success, or ``(None, reason)``
+        when the audio could not be read.
+        """
+        if result is None or result[0] is None:
+            reason = "The audio file could not be read."
+            if isinstance(result, (tuple, list)) and len(result) > 1 and result[1]:
+                reason = str(result[1])
             import logging
-            logging.getLogger(__name__).warning("WaveformViewer: audio load failed")
+            logging.getLogger(__name__).warning(
+                "WaveformViewer: audio load failed: %s", reason)
             self._stop_loading()
-            self.loading_complete.emit()
+            # Report the failure instead of claiming success. Emitting
+            # loading_complete here is what let a "Project loaded" message
+            # appear for a waveform that never rendered.
+            self.loading_failed.emit(reason)
         else:
             data, sr = result
             self.audio_data = data.astype('float32')
@@ -201,7 +219,19 @@ class WaveformViewer(QWidget):
             self._peaks_thread.start()
 
     def _on_peaks_computed(self, peaks_result):
-        """Receive pre-computed peaks from background thread."""
+        """Receive pre-computed peaks from background thread.
+
+        A failure arrives as ``(None, reason)`` -- see ``_PeaksWorker.run``.
+        """
+        if isinstance(peaks_result, tuple) and peaks_result and peaks_result[0] is None:
+            reason = peaks_result[1] if len(peaks_result) > 1 else None
+            import logging
+            logging.getLogger(__name__).warning(
+                "WaveformViewer: peaks computation failed: %s", reason)
+            self._stop_loading()
+            self.loading_failed.emit(reason or
+                                     "The waveform could not be rendered.")
+            return
         self.peaks = peaks_result
         self._cached_width = self.width()
         self._stop_loading()
@@ -727,7 +757,7 @@ class WaveformViewer(QWidget):
 class _AudioLoaderWorker(QObject):
     """Loads audio data in a background thread and emits the result."""
 
-    finished = pyqtSignal(object)  # emits (data, sample_rate) tuple or None on failure
+    finished = pyqtSignal(object)  # (data, sample_rate) on success, (None, reason) on failure
 
     def __init__(self, audio_path: str):
         super().__init__()
@@ -743,8 +773,10 @@ class _AudioLoaderWorker(QObject):
             if data.dtype not in (np.float32, np.float64):
                 data = data.astype(np.float32) / 32768.0
             self.finished.emit((data, sr))
-        except Exception:
-            self.finished.emit(None)
+        except Exception as exc:
+            # Carry the reason so the UI can tell the user what went wrong
+            # rather than just silently showing an empty waveform.
+            self.finished.emit((None, f"{type(exc).__name__}: {exc}"))
 
 
 class _PeaksWorker(QObject):
@@ -762,30 +794,37 @@ class _PeaksWorker(QObject):
         self._view_end = view_end
 
     def run(self):
-        import numpy as np
-        data = self._audio_data
-        sr = float(self._sample_rate)
-        n = len(data)
-        width = self._width
-        vstart = max(0.0, self._view_start)
-        vend = min(self._duration, self._view_end)
-        s0 = int(vstart * sr)
-        s1 = int(vend * sr)
-        if s1 > n:
-            s1 = n
-        span = max(1, s1 - s0)
-        peaks = np.zeros((width, 2), dtype=np.float32)
-        for col in range(width):
-            a = s0 + int(col * span / width)
-            b = s0 + int((col + 1) * span / width)
-            if b > a and b <= n:
-                chunk = data[a:b]
-                peaks[col, 0] = float(chunk.min())
-                peaks[col, 1] = float(chunk.max())
-            else:
-                peaks[col, 0] = 0.0
-                peaks[col, 1] = 0.0
-        self.finished.emit(peaks)
+        # Guarded because the peaks computation is the last step of waveform
+        # rendering: an exception escaping here would never emit `finished`,
+        # leaving the spinner running forever with no diagnosis. Emitting a
+        # signal carrying the reason lets the viewer report the failure.
+        try:
+            import numpy as np
+            data = self._audio_data
+            sr = float(self._sample_rate)
+            n = len(data)
+            width = self._width
+            vstart = max(0.0, self._view_start)
+            vend = min(self._duration, self._view_end)
+            s0 = int(vstart * sr)
+            s1 = int(vend * sr)
+            if s1 > n:
+                s1 = n
+            span = max(1, s1 - s0)
+            peaks = np.zeros((width, 2), dtype=np.float32)
+            for col in range(width):
+                a = s0 + int(col * span / width)
+                b = s0 + int((col + 1) * span / width)
+                if b > a and b <= n:
+                    chunk = data[a:b]
+                    peaks[col, 0] = float(chunk.min())
+                    peaks[col, 1] = float(chunk.max())
+                else:
+                    peaks[col, 0] = 0.0
+                    peaks[col, 1] = 0.0
+            self.finished.emit(peaks)
+        except Exception as exc:
+            self.finished.emit((None, f"{type(exc).__name__}: {exc}"))
 
 
 # ── Speed Knob ────────────────────────────────────────────────────

@@ -78,6 +78,12 @@ def build_html_content(transcript_text, settings, project_info, audio_file_path=
     else:
         font_family = "'Courier New', monospace"
 
+    # No text colour is set for h1 / .headerstyle on purpose: the header must
+    # follow the viewer's theme the same way the transcript body does. Qt's
+    # rich-text engine treats an unset colour as "inherits from the palette"
+    # (QBrush style NoBrush), so the title and memo stay readable on the dark
+    # preview background. A hardcoded dark colour (it used to be #333) was
+    # nearly invisible there.
     html_content = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -92,12 +98,10 @@ body {{
 }}
 h1 {{
     font-family: Arial, sans-serif;
-    color: #333;
     padding-bottom: 10px;
 }}
 .headerstyle {{
     font-family: Arial, sans-serif;
-    color: #333;
 }}
 p {{
     margin: 0;

@@ -1860,6 +1860,7 @@ def test_reopening_project_centres_at_the_edges(app, monkeypatch, tmp_path):
             win.load_project_from_path(path)
             app.processEvents()
 
+            assert not _stub_questions.errors, _stub_questions.errors
             assert win.current_block_index == saved
             assert win._window_anchor_index == saved
             start, end = win._window_visible_range()
@@ -1983,6 +1984,157 @@ def test_new_subtitle_import_starts_centred_at_top(app, monkeypatch,
         assert win.current_block_index == 0
         assert win._window_anchor_index == 0, (
             "view stayed anchored on the old position after import")
+    finally:
+        _close_window(win)
+
+
+# ── waveform failure reporting / project-load message timing ─────
+
+def test_audio_load_failure_emits_loading_failed_not_complete(app):
+    """An unreadable audio file must report failure, not success.
+
+    loading_complete used to fire on failure as well, so a caller could not
+    tell a rendered waveform from a failed one -- and a "Success" message
+    could appear for a waveform that never loaded.
+    """
+    from widgets import WaveformViewer, _AudioLoaderWorker
+
+    viewer = WaveformViewer()
+    failed, completed = [], []
+    viewer.loading_failed.connect(lambda reason: failed.append(reason))
+    viewer.loading_complete.connect(lambda: completed.append(True))
+
+    worker = _AudioLoaderWorker("/definitely/not/a/real/file.wav")
+    worker.finished.connect(viewer._on_audio_loaded)
+    worker.run()
+    app.processEvents()
+
+    assert failed, "loading_failed was not emitted for unreadable audio"
+    assert not completed, "loading_complete fired for a failed audio load"
+    assert failed[0], "failure carried no reason"
+    viewer.deleteLater()
+    app.processEvents()
+
+
+def test_peaks_failure_emits_loading_failed(app):
+    """A failure while computing peaks is reported, not left hanging.
+
+    The peaks step is the end of waveform rendering; an uncaught exception
+    there would never emit anything and leave the spinner running forever.
+    """
+    from widgets import WaveformViewer, _PeaksWorker
+
+    viewer = WaveformViewer()
+    failed, completed = [], []
+    viewer.loading_failed.connect(lambda reason: failed.append(reason))
+    viewer.loading_complete.connect(lambda: completed.append(True))
+
+    worker = _PeaksWorker(None, 44100, 1.0, 100, 0.0, 1.0)  # raises
+    worker.finished.connect(viewer._on_peaks_computed)
+    worker.run()
+    app.processEvents()
+
+    assert failed, "loading_failed was not emitted for a peaks failure"
+    assert not completed
+    viewer.deleteLater()
+    app.processEvents()
+
+
+def test_peaks_success_still_emits_loading_complete(app):
+    """The happy path is unchanged."""
+    import numpy as np
+    from widgets import WaveformViewer, _PeaksWorker
+
+    viewer = WaveformViewer()
+    failed, completed = [], []
+    viewer.loading_failed.connect(lambda reason: failed.append(reason))
+    viewer.loading_complete.connect(lambda: completed.append(True))
+
+    data = np.zeros(44100, dtype="float32")
+    worker = _PeaksWorker(data, 44100, 1.0, 50, 0.0, 1.0)
+    worker.finished.connect(viewer._on_peaks_computed)
+    worker.run()
+    app.processEvents()
+
+    assert completed, "loading_complete was not emitted on success"
+    assert not failed
+    viewer.deleteLater()
+    app.processEvents()
+
+
+def test_waveform_failure_raises_a_warning(app, monkeypatch):
+    """The failure handler surfaces a visible warning with the reason."""
+    from PyQt5.QtWidgets import QMessageBox
+
+    warnings_seen = []
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        staticmethod(lambda *a, **k: warnings_seen.append(a[1:])
+                     or QMessageBox.Ok))
+
+    win = _import_window(app)
+    try:
+        win._on_waveform_failed("boom: unsupported codec")
+        assert warnings_seen, "no warning shown for a waveform failure"
+        title, text = warnings_seen[0][0], warnings_seen[0][1]
+        assert "unsupported codec" in text, f"{title}: {text}"
+    finally:
+        _close_window(win)
+
+
+def test_project_load_message_is_not_deferred(app, monkeypatch, tmp_path):
+    """The success dialog shows during load, not later from a waveform signal.
+
+    It used to be deferred until the waveform finished rendering, so it could
+    pop up long after the user had moved on to other work.
+    """
+    from PyQt5.QtWidgets import QMessageBox
+
+    infos = []
+    monkeypatch.setattr(
+        QMessageBox, "information",
+        staticmethod(lambda *a, **k: infos.append(str(a[1:])) or QMessageBox.Ok))
+    monkeypatch.setattr(
+        QMessageBox, "critical",
+        staticmethod(lambda *a, **k: QMessageBox.Ok))
+
+    # The source must no longer defer the message onto loading_complete.
+    import editor as _editor_module
+    source = open(_editor_module.__file__, encoding="utf-8").read()
+    assert "_on_waveform_ready" not in source, (
+        "project-load success dialog is deferred again")
+
+    win = _import_window(app)
+    try:
+        infos.clear()
+        win.load_project_from_path(_write_project(tmp_path, 0))
+        app.processEvents()
+        assert len(infos) == 1, f"expected one success box, saw {infos}"
+    finally:
+        _close_window(win)
+
+
+def test_setup_shortcuts_survives_already_disconnected_shortcuts(app):
+    """setup_shortcuts must not raise when a stale QShortcut is disconnected.
+
+    QShortcut.disconnect() raises TypeError("disconnect() of all signals
+    failed") when the shortcut has no connections left. That exception used to
+    abort the caller -- project loading swallowed it and bailed out before
+    restoring the window anchor, leaving the reopened project uncentred.
+    """
+    from PyQt5.QtWidgets import QShortcut
+
+    win = _import_window(app)
+    try:
+        # Leave shortcuts alive but disconnected, as happens when
+        # deleteLater() has not run yet after an earlier setup_shortcuts().
+        for shortcut in win.findChildren(QShortcut):
+            try:
+                shortcut.disconnect()
+            except TypeError:
+                pass
+
+        win.setup_shortcuts()          # must not raise
     finally:
         _close_window(win)
 

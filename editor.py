@@ -408,6 +408,9 @@ class SRTEditor(QMainWindow):
         self.waveform_viewer.segment_end_changed.connect(self._on_waveform_end_changed)
         self.waveform_viewer.drag_started.connect(self._on_waveform_drag_started)
         self.waveform_viewer.seek_requested.connect(self._on_waveform_seek)
+        # Report waveform-rendering failures, which happen in a background
+        # thread after the audio has already been accepted by VLC.
+        self.waveform_viewer.loading_failed.connect(self._on_waveform_failed)
         left_panel.addWidget(self.waveform_viewer)
 
         # Navigation buttons
@@ -1412,7 +1415,16 @@ class SRTEditor(QMainWindow):
     def setup_shortcuts(self):
         # Clear any existing shortcuts first (to avoid duplicates)
         for shortcut in self.findChildren(QShortcut):
-            shortcut.disconnect()
+            # A QShortcut may already be disconnected -- e.g. still alive as a
+            # child because deleteLater() has not run yet, and disconnected
+            # here on an earlier pass. Calling disconnect() on it raises
+            # TypeError("disconnect() of all signals failed"), which used to
+            # abort the whole caller (project loading swallows such errors and
+            # bails out before finishing).
+            try:
+                shortcut.disconnect()
+            except TypeError:
+                pass
             shortcut.deleteLater()
         
         # Dynamic speaker shortcuts based on current count
@@ -1894,6 +1906,23 @@ class SRTEditor(QMainWindow):
         # Keep the playhead marker in sync so "set marker to playhead"
         # reflects a clicked position even when audio is paused.
         self.waveform_viewer.set_playback_position(seconds)
+
+    def _on_waveform_failed(self, reason):
+        """Report that the waveform could not be rendered.
+
+        The audio may still be playable through VLC -- this is about the
+        visual waveform only -- so the wording says so. Previously the
+        waveform simply stayed empty with no explanation, and a "Success"
+        message could even appear for it.
+        """
+        logger.warning("Waveform rendering failed: %s", reason)
+        QMessageBox.warning(
+            self,
+            "Waveform Not Rendered",
+            "The waveform could not be displayed for this audio file.\n\n"
+            f"Reason: {reason}\n\n"
+            "Playback may still work; only the waveform view is affected.",
+        )
 
     def eventFilter(self, obj, event):
         """Global routing of the waveform-marker keyboard shortcuts.
@@ -2583,16 +2612,13 @@ CapsQual was engineered with the help of DeepSeek AI.
                 self.audio_file_path = audio_path
                 self.original_audio_duration = 0
                 self.load_audio_file_for_project(audio_path, self.playback_speed)
-                # Defer success dialog until waveform is fully loaded
-                def _on_waveform_ready():
-                    try:
-                        self.waveform_viewer.loading_complete.disconnect(_on_waveform_ready)
-                    except TypeError:
-                        pass
-                    QMessageBox.information(self, "Success", f"Project loaded from {file_path}")
-                self.waveform_viewer.loading_complete.connect(_on_waveform_ready)
-            else:
-                QMessageBox.information(self, "Success", f"Project loaded from {file_path}")
+
+            # Report completion right away. The waveform keeps rendering in
+            # the background; waiting for it (as this used to) meant a
+            # "Project loaded" dialog could pop up long after the user had
+            # moved on to other work. A waveform failure is reported
+            # separately, see _on_waveform_failed.
+            QMessageBox.information(self, "Success", f"Project loaded from {file_path}")
 
             # Theme is no longer project-scoped — ignore viewer_theme from old
             # project files. Theme preference is managed via QSettings globally.
